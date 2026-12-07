@@ -574,6 +574,69 @@ async def case_running_task_id_persisted() -> None:
     print("  running task id persisted, foreign terminal rejected OK")
 
 
+class NotReadyHub:
+    """ensure_ready returns None (brand-new side chat), get returns the sub."""
+    def __init__(self, store: TaskStore | None = None) -> None:
+        self.sub = FakeSub(store)
+
+    async def ensure_ready(self, session_id, timeout):
+        return None
+
+    def get(self, session_id):
+        return self.sub
+
+
+async def case_submit_not_ready_then_ready() -> None:
+    """P0-3: submit while not ready keeps the hold, then arms the floor on
+    reconnect and releases — a held bound reply survives, no fail-open."""
+    store, _ = make_store()
+    hub, notifier = NotReadyHub(store), FakeNotifier()
+    view = TurnView(None)
+    turn_id = new_turn(store)
+    driver = build(store, hub, view, notifier, turn_id)
+    driver.resume_ready_max_sec = 3.0
+    drv.send_without_wait = fake_send_ok
+    hub.sub.connected = False
+
+    ok, err = await driver.submit("你好")   # not ready -> hold kept, background waiter
+    assert ok, err
+    assert driver._resume_pending is True, "not-ready submit must keep _resume_pending"
+    hub.sub.feed(ev("delta.message_done",
+                    {"message_id": "m-1", "display_text": "重连后补发正文",
+                     "reply_to_message_id": "u-1"}, seq=5))
+    assert not view.replies, "held events reached the view before the floor was armed"
+
+    hub.sub.connected = True
+    await asyncio.sleep(0.8)        # waiter -> arm floor (0.4s) -> release
+    assert view.replies.get("m-1") is not None, "floor dropped a held bound reply"
+    assert driver._resume_pending is False
+    store.close()
+    print("  submit not-ready -> ready arms floor then releases .. OK")
+
+
+async def case_submit_waiter_timeout_keeps_hold() -> None:
+    """P0-2: a waiter timeout must NOT release the un-armed hold (no fail-open
+    delayed by resume_ready_max_sec). The hold and hard gate stay in place."""
+    store, _ = make_store()
+    hub, notifier = NotReadyHub(store), FakeNotifier()
+    view = TurnView(None)
+    turn_id = new_turn(store)
+    driver = build(store, hub, view, notifier, turn_id)
+    driver.resume_ready_max_sec = 0.3
+    drv.send_without_wait = fake_send_ok
+    hub.sub.connected = False
+
+    ok, err = await driver.submit("你好")
+    assert ok, err
+    await asyncio.sleep(0.6)        # waiter times out (0.3s) without arming
+    assert driver._resume_pending is True, "timeout cleared _resume_pending"
+    assert turn_id in hub.sub.held, "timeout released the un-armed hold (fail-open)"
+    hub.sub.feed(ev("task.status", {"status": "completed", "task_id": "t-stale"}, seq=1))
+    assert view.task_finished is False, "un-armed snapshot leaked into the view"
+    store.close()
+    print("  waiter timeout keeps hold, no fail-open ........... OK")
+
+
 async def main() -> int:
     print("turn driver checks")
     await case_quick_answer()
@@ -594,6 +657,8 @@ async def main() -> int:
     await case_disconnected_hard_gate()
     await case_bound_reply_exempt_from_floor()
     await case_running_task_id_persisted()
+    await case_submit_not_ready_then_ready()
+    await case_submit_waiter_timeout_keeps_hold()
     print("all checks passed")
     return 0
 

@@ -508,6 +508,7 @@ class TaskStore:
             ("thread_id", "INTEGER"),
             ("msg_id", "INTEGER"),
             ("actor", "TEXT NOT NULL DEFAULT ''"),
+            ("attempt", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col not in ccols:
                 self._db.execute(f"ALTER TABLE callbacks ADD COLUMN {col} {decl}")
@@ -699,6 +700,35 @@ class TaskStore:
                 (account, callback_query_id),
             )
             self._db.commit()
+
+    def mark_callback_unknown(self, account: str, callback_query_id: str) -> None:
+        """Terminal state distinct from submitted: the submit outcome is unknown
+        (it may have run), so it must never be auto-retried. submitted=2 keeps it
+        out of pending_callbacks (WHERE submitted=0) and note_callback returns
+        False for a redelivered callback."""
+        with self._lock:
+            self._db.execute(
+                "UPDATE callbacks SET submitted = 2 WHERE account = ? AND callback_query_id = ?",
+                (account, callback_query_id),
+            )
+            self._db.commit()
+
+    def bump_callback_attempt(self, account: str, callback_query_id: str) -> int:
+        """Increment the retry counter for a rejected verdict and return it. The
+        sweep binds (callback_query_id, attempt) into a fresh dedup key so the
+        retry creates a new turn instead of hitting the rejected one's dedup."""
+        with self._lock:
+            self._db.execute(
+                "UPDATE callbacks SET attempt = attempt + 1"
+                " WHERE account = ? AND callback_query_id = ?",
+                (account, callback_query_id),
+            )
+            row = self._db.execute(
+                "SELECT attempt FROM callbacks WHERE account = ? AND callback_query_id = ?",
+                (account, callback_query_id),
+            ).fetchone()
+            self._db.commit()
+        return int(row[0]) if row else 0
 
     def pending_callbacks(self, limit: int = 100) -> list[dict[str, Any]]:
         """Verdicts recorded but never handed to Muse (crash/timeout mid-submit)."""

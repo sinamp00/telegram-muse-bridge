@@ -141,7 +141,10 @@ class TurnDriver:
             # Let the subscription's opening state snapshot land, then treat
             # everything up to this seq as belonging to earlier turns.
             await self._arm_floor(sub, "submit")
-        sub.release(self.turn_id)
+            sub.release(self.turn_id)
+        # If not ready, keep the hold: releasing now would leave seq_floor=0
+        # (fail-open) and let the reconnect snapshot be claimed as this turn.
+        # The floor is armed after wait_ready below (or on reconnect).
 
         try:
             ack = await send_without_wait(
@@ -183,12 +186,28 @@ class TurnDriver:
         for item in emitted:
             self._record(item)
 
-        if not pre_ready and not await sub.wait_ready(10.0):
-            # The request is out, but nothing is streaming back. Give it a
-            # bounded window instead of the full task ceiling.
-            self.store.event(self.turn_id, "subscribe_lost", {})
-            self.deadline_override = time.monotonic() + 900.0
-            self._override_armed_at = time.monotonic()
+        if not pre_ready:
+            if await sub.wait_ready(10.0):
+                # Snapshot has landed: arm the floor from the post-snapshot seq
+                # (bound replies are exempt), then release the held events. An
+                # arm failure must not release un-armed: detach + mark unknown.
+                try:
+                    await self._arm_floor(sub, "submit", None)
+                except Exception as exc:
+                    self.store.event(self.turn_id, "arm_floor_failed", {"error": str(exc)})
+                    self.store.update(self.turn_id, status="unknown", submit_state="unknown")
+                    sub.detach(self.turn_id)
+                    return False, f"订阅基线建立失败：{exc}"
+                sub.release(self.turn_id)
+            else:
+                # Still down: keep the hold and the hard gate. Arm the floor on
+                # reconnect via the same bounded waiter resume uses, so the
+                # snapshot can never be claimed fail-open with seq_floor=0.
+                self.store.event(self.turn_id, "subscribe_lost", {})
+                self.deadline_override = time.monotonic() + 900.0
+                self._override_armed_at = time.monotonic()
+                self._resume_pending = True
+                asyncio.create_task(self._release_when_ready(sub, None))
         return True, ""
 
     # -- resume after restart ----------------------------------------------
@@ -271,27 +290,37 @@ class TurnDriver:
         asyncio.create_task(self._release_when_ready(sub, None))
 
     async def _release_when_ready(self, sub, baseline: tuple[int, int] | None) -> None:
-        """Wait (bounded) for a slow reconnect, then arm the baseline and go."""
+        """Wait (bounded) for a slow reconnect, then arm the baseline and go.
+
+        The hold is released *only* after the floor is armed. On timeout we keep
+        the hold and the hard gate (``_resume_pending`` stays True): an un-armed
+        snapshot must never be fed to the view fail-open. The turn's own deadline
+        / detach finishes it instead. An arm failure detaches and marks unknown.
+        """
         deadline = time.monotonic() + self.resume_ready_max_sec
-        try:
-            while time.monotonic() < deadline:
-                if await sub.wait_ready(min(30.0, max(1.0, deadline - time.monotonic()))):
+        while time.monotonic() < deadline:
+            if await sub.wait_ready(min(30.0, max(1.0, deadline - time.monotonic()))):
+                try:
                     await self._arm_floor(sub, "resume", baseline)
-                    # Events only count from the reconnect: restart the quiet
-                    # window so a reply still being produced is not mistaken
-                    # for silence.
-                    self.view.last_activity = time.monotonic()
+                except Exception as exc:
+                    self.store.event(self.turn_id, "arm_floor_failed", {"error": str(exc)})
+                    self.store.update(self.turn_id, status="unknown", submit_state="unknown")
                     self._resume_pending = False
+                    sub.detach(self.turn_id)
                     return
-            self.store.event(self.turn_id, "resume_ready_timeout",
-                             {"waited": int(self.resume_ready_max_sec)})
-            # Do not declare the turn over while the subscription is still down:
-            # _is_settled() hard-gates on connectivity. Reset the activity clock
-            # so that, once it reconnects, settling requires connected + quiet.
-            self.view.last_activity = time.monotonic()
-            self._resume_pending = False
-        finally:
-            sub.release(self.turn_id)
+                # Events only count from the reconnect: restart the quiet
+                # window so a reply still being produced is not mistaken
+                # for silence.
+                self.view.last_activity = time.monotonic()
+                self._resume_pending = False
+                sub.release(self.turn_id)
+                return
+        self.store.event(self.turn_id, "resume_ready_timeout",
+                         {"waited": int(self.resume_ready_max_sec)})
+        # Still down after the bounded wait: do NOT release the un-armed hold.
+        # Keep the hard gate; reset the activity clock so settling requires
+        # connected + quiet once it reconnects. The turn deadline/detach ends it.
+        self.view.last_activity = time.monotonic()
 
     # -- main loop ----------------------------------------------------------
     async def run(self) -> str:
@@ -492,7 +521,8 @@ class TurnDriver:
                 continue
             if not reply.done and not final:
                 continue
-            text = reply.text.strip()
+            raw = reply.text
+            text = raw.strip()
             if not text:
                 if reply.done:
                     self._delivered.add(message_id)
@@ -501,15 +531,16 @@ class TurnDriver:
                 self._delivered.add(message_id)
                 continue
             # A partial body sent at closing time is not "delivered": the full
-            # text may still arrive. Remember what we sent so the completed
-            # version only publishes the remainder instead of duplicating it.
+            # text may still arrive. The prefix is tracked in RAW coordinates
+            # (same as the ledger text); only the suffix we publish is stripped.
             partial = self._partial_sent.get(message_id)
             if not reply.done:
-                out_text = text
-                if partial and text.startswith(partial):
-                    out_text = text[len(partial):].strip()
+                if partial and raw.startswith(partial):
+                    out_text = raw[len(partial):].strip()
                     if not out_text:
                         continue
+                else:
+                    out_text = text
                 try:
                     await self.notifier.publish(out_text, first=not self._first_published)
                 except Exception as exc:
@@ -519,17 +550,18 @@ class TurnDriver:
                     log.warning("[%s] could not deliver partial %s: %s",
                                 self.account, message_id, exc)
                     continue
-                self._partial_sent[message_id] = text
-                self.store.note_partial_sent(self.account, message_id, text)
+                self._partial_sent[message_id] = raw
+                self.store.note_partial_sent(self.account, message_id, raw)
                 self._first_published = True
                 self.store.update(self.turn_id, reply_text=self.view.joined_text()[:60000])
                 self.store.event(
                     self.turn_id, "delivered_partial", {"id": message_id, "chars": len(out_text)}
                 )
                 continue
-            out_text = text
-            if partial and text.startswith(partial):
-                out_text = text[len(partial):].strip()
+            if partial and raw.startswith(partial):
+                out_text = raw[len(partial):].strip()
+            else:
+                out_text = text
             try:
                 if out_text:
                     await self.notifier.publish(out_text, first=not self._first_published)

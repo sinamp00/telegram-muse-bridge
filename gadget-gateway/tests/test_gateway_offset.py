@@ -268,6 +268,79 @@ class ReplyPersistenceTest(unittest.TestCase):
             self.assertEqual(row["text"][len(row["sent_prefix"]):], "def")
             store.close()
 
+    def test_partial_leading_whitespace_raw_prefix(self) -> None:
+        """P0-6: a body with leading whitespace stores the RAW sent prefix, so the
+        suffix slices correctly and a second sweep closes it (no infinite republish)."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            store = TaskStore(str(Path(tmp) / "t.sqlite3"))
+            turn_id = store.create_turn(
+                account="t", session_id=None, session_key="1",
+                chat_id=1, thread_id=None, user_tg_msg_id=1,
+            )
+            store.save_reply("t", turn_id, Reply("m-1", "  abc def", "", False, True))
+            store.update(turn_id, status="finished")
+            # raw prefix (with leading spaces) recorded exactly as stored in text
+            store.note_partial_sent("t", "m-1", "  abc")
+            row = store.undelivered_replies()[0]
+            self.assertEqual(row["sent_prefix"], "  abc")
+            self.assertEqual(row["text"][len(row["sent_prefix"]):].strip(), "def")
+            # full raw prefix sent -> leaves the sweep, still not "delivered" (not done)
+            store.note_partial_sent("t", "m-1", "  abc def")
+            self.assertEqual(store.undelivered_replies(), [])
+            self.assertFalse(store.was_delivered("t", "m-1"))
+            store.close()
+
+    def test_dedup_outbox_state_matrix(self) -> None:
+        """P0-1: dedup closes the outbox only when the verdict reached Muse."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            g = make_gateway(tmp)
+            rt = make_rt()
+            delivered = [
+                {"submit_state": "acked", "status": "submitted"},
+                {"submit_state": "acked", "status": "running"},
+                {"submit_state": None, "status": "finished"},
+                {"submit_state": None, "status": "empty"},
+                {"submit_state": None, "status": "resumed"},
+            ]
+            kept = [
+                {"submit_state": "submitting", "status": "submitting"},
+                {"submit_state": None, "status": "pending"},
+                {"submit_state": "rejected", "status": "failed"},
+                {"submit_state": "unknown", "status": "unknown"},
+            ]
+            for ex in delivered:
+                called = []
+                ex = dict(ex, turn_id="t-" + str(ex))
+                g._close_outbox_if_delivered(rt, ex, lambda tid: called.append(tid))
+                self.assertEqual(len(called), 1, f"delivered not closed: {ex}")
+            for ex in kept:
+                called = []
+                ex = dict(ex, turn_id="t-" + str(ex))
+                g._close_outbox_if_delivered(rt, ex, lambda tid: called.append(tid))
+                self.assertEqual(called, [], f"undelivered wrongly closed: {ex}")
+
+    def test_approval_dedup_id_stable_negative(self) -> None:
+        f = gateway_mod.approval_dedup_id
+        a0, a0b, a1 = f("cq-1", 0), f("cq-1", 0), f("cq-1", 1)
+        self.assertEqual(a0, a0b)
+        self.assertNotEqual(a0, a1)
+        self.assertLess(a0, 0)
+        self.assertLess(a1, 0)
+        self.assertNotEqual(f("cq-1", 0), f("cq-2", 0))
+
+    def test_callback_unknown_terminal_and_attempt(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            store = TaskStore(str(Path(tmp) / "t.sqlite3"))
+            self.assertTrue(store.note_callback("t", "cq-1", "ap-1", "approve",
+                                                chat_id=1, msg_id=5, actor="u"))
+            self.assertEqual(store.bump_callback_attempt("t", "cq-1"), 1)
+            self.assertEqual(store.bump_callback_attempt("t", "cq-1"), 2)
+            store.mark_callback_unknown("t", "cq-1")
+            self.assertEqual(store.pending_callbacks(), [])
+            self.assertFalse(store.note_callback("t", "cq-1", "ap-1", "approve",
+                                                 chat_id=1, msg_id=5, actor="u"))
+            store.close()
+
     def test_confirm_after_exception_does_not_pin_watermark(self) -> None:
         """P0-1: an update already confirmed must never re-enter retry and pin the
         watermark forever (Telegram will not redeliver it)."""
