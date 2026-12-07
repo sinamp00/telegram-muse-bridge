@@ -464,6 +464,33 @@ CREATE TABLE IF NOT EXISTS callbacks (
 OPEN_STATUSES = ("submitting", "submitted", "resumed", "unknown", "running")
 ACTIVE_STATUSES = ("submitting", "submitted", "resumed", "running")
 
+CALLBACK_MAX_ATTEMPTS = 4  # initial dispatch plus at most three retries
+CALLBACK_RETRY_BASE = 300
+CALLBACK_CLAIM_LEASE = 1800  # spans a normal cold wake; stale writers are fenced
+CALLBACK_NOTICE_LEASE = 300
+
+
+def approval_dedup_id(callback_query_id: str, attempt: int) -> int:
+    """Keep the v3.1.7 negative turn key; real Telegram message ids are positive."""
+    h = uuid.uuid5(uuid.NAMESPACE_URL, f"approval:{callback_query_id}:{attempt}").int
+    return -((h % 2_000_000_000) + 1)
+
+
+class StaleCallbackClaim(Exception):
+    """An expired dispatcher was superseded before it could create a turn."""
+
+
+def submit_outcome(state: str | None, status: str | None) -> str:
+    """Require positive evidence for retry; contradictions never justify replay."""
+    delivered = status in ("submitted", "running", "resumed", "finished", "empty")
+    if state == "unknown" or status == "unknown" or (state == "rejected" and delivered):
+        return "unknown"
+    if state == "acked" or delivered:
+        return "acked"
+    if state == "rejected":
+        return "rejected"
+    return "unknown" if status == "failed" else "pending"
+
 
 class TaskStore:
     """SQLite ledger for turns, the events seen for them, and subscription gaps."""
@@ -476,6 +503,7 @@ class TaskStore:
         self._db.row_factory = sqlite3.Row
         with self._lock:
             self._db.executescript(SCHEMA)
+            self._db.execute("BEGIN IMMEDIATE")  # serialize column inspection/ALTERs across upgraders
             self._migrate()
             try:
                 os.chmod(self.path, 0o600)
@@ -509,9 +537,19 @@ class TaskStore:
             ("msg_id", "INTEGER"),
             ("actor", "TEXT NOT NULL DEFAULT ''"),
             ("attempt", "INTEGER NOT NULL DEFAULT 0"),
+            ("next_check", "REAL NOT NULL DEFAULT 0"),
+            ("claim", "TEXT"),
+            ("notice_due", "REAL"),
+            ("notice_attempt", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col not in ccols:
                 self._db.execute(f"ALTER TABLE callbacks ADD COLUMN {col} {decl}")
+        if "next_check" not in ccols:
+            self._db.execute("UPDATE callbacks SET next_check = ts WHERE submitted = 0")
+        self._db.execute("CREATE INDEX IF NOT EXISTS idx_callbacks_due"
+                         " ON callbacks(submitted, next_check, ts)")
+        self._db.execute("CREATE INDEX IF NOT EXISTS idx_callback_notices"
+                         " ON callbacks(notice_due) WHERE notice_due IS NOT NULL")
 
     # -- writes -------------------------------------------------------------
     def create_turn(
@@ -523,10 +561,21 @@ class TaskStore:
         chat_id: int,
         thread_id: int | None,
         user_tg_msg_id: int | None,
+        callback_claim: tuple[str, str] | None = None,
     ) -> str:
         turn_id = uuid.uuid4().hex
         now = time.time()
-        with self._lock:
+        with self._lock, self._db:
+            if callback_claim is not None:
+                # Fence check and turn insertion must be one write transaction,
+                # even when another process recovers an expired pre-turn lease.
+                self._db.execute("BEGIN IMMEDIATE")
+                live = self._db.execute(
+                    "SELECT 1 FROM callbacks WHERE account=? AND callback_query_id=?"
+                    " AND submitted=0 AND claim=?", (account, *callback_claim),
+                ).fetchone()
+                if not live:
+                    raise StaleCallbackClaim()
             self._db.execute(
                 "INSERT INTO turns (turn_id, account, session_id, session_key, chat_id,"
                 " thread_id, user_tg_msg_id, created_at, updated_at)"
@@ -534,7 +583,6 @@ class TaskStore:
                 (turn_id, account, session_id, session_key, chat_id, thread_id,
                  user_tg_msg_id, now, now),
             )
-            self._db.commit()
         return turn_id
 
     def update(self, turn_id: str, **fields: Any) -> None:
@@ -624,6 +672,16 @@ class TaskStore:
             row = self._db.execute("SELECT * FROM turns WHERE turn_id = ?", (turn_id,)).fetchone()
         return dict(row) if row else None
 
+    def recover_turn_status(self, snapshot: dict[str, Any], status: str) -> bool:
+        """Never overwrite a newer ACK/terminal transition using a startup snapshot."""
+        with self._lock, self._db:
+            return bool(self._db.execute(
+                "UPDATE turns SET status=?, updated_at=? WHERE turn_id=?"
+                " AND status IS ? AND submit_state IS ? AND updated_at=?",
+                (status, time.time(), snapshot["turn_id"], snapshot["status"],
+                 snapshot["submit_state"], snapshot["updated_at"]),
+            ).rowcount)
+
     def turn_by_user_msg(
         self, account: str, chat_id: int, user_tg_msg_id: int
     ) -> dict[str, Any] | None:
@@ -669,75 +727,207 @@ class TaskStore:
         *, chat_id: int | None = None, thread_id: int | None = None,
         msg_id: int | None = None, actor: str = "",
     ) -> bool:
-        """Outbox: record an approval verdict *before* any side effect.
-
-        Returns True when the verdict still needs delivery (new row, or a prior
-        attempt that never reached Muse). Returns False only once it has been
-        marked submitted, so a redelivered callback never approves twice but a
-        verdict lost to a crash is re-delivered rather than silently dropped.
-        """
-        with self._lock:
+        """Record before side effects. Duplicate taps may inspect, not reset, the outbox."""
+        now = time.time()
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT OR IGNORE INTO callbacks (account, callback_query_id, approval_id,"
+                " verdict, ts, chat_id, thread_id, msg_id, actor, next_check)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (account, callback_query_id, approval_id, verdict, now,
+                 chat_id, thread_id, msg_id, actor, now),
+            )
             row = self._db.execute(
-                "SELECT submitted FROM callbacks WHERE account = ? AND callback_query_id = ?",
+                "SELECT submitted FROM callbacks WHERE account=? AND callback_query_id=?",
                 (account, callback_query_id),
             ).fetchone()
-            if row is not None:
-                return not bool(row[0])
-            self._db.execute(
-                "INSERT INTO callbacks (account, callback_query_id, approval_id,"
-                " verdict, ts, submitted, chat_id, thread_id, msg_id, actor)"
-                " VALUES (?,?,?,?,?,0,?,?,?,?)",
-                (account, callback_query_id, approval_id, verdict, time.time(),
-                 chat_id, thread_id, msg_id, actor),
-            )
-            self._db.commit()
-            return True
+            return row[0] == 0
 
     def mark_callback_submitted(self, account: str, callback_query_id: str) -> None:
-        with self._lock:
+        with self._lock, self._db:
             self._db.execute(
-                "UPDATE callbacks SET submitted = 1 WHERE account = ? AND callback_query_id = ?",
+                "UPDATE callbacks SET submitted=1, claim=NULL"
+                " WHERE account=? AND callback_query_id=? AND submitted=0",
                 (account, callback_query_id),
             )
-            self._db.commit()
 
     def mark_callback_unknown(self, account: str, callback_query_id: str) -> None:
-        """Terminal state distinct from submitted: the submit outcome is unknown
-        (it may have run), so it must never be auto-retried. submitted=2 keeps it
-        out of pending_callbacks (WHERE submitted=0) and note_callback returns
-        False for a redelivered callback."""
-        with self._lock:
+        """Terminalize AND enqueue the chat notice in the same transaction."""
+        with self._lock, self._db:
             self._db.execute(
-                "UPDATE callbacks SET submitted = 2 WHERE account = ? AND callback_query_id = ?",
-                (account, callback_query_id),
+                "UPDATE callbacks SET submitted=2, claim=NULL, notice_due=?"
+                " WHERE account=? AND callback_query_id=? AND submitted=0",
+                (time.time(), account, callback_query_id),
             )
-            self._db.commit()
 
-    def bump_callback_attempt(self, account: str, callback_query_id: str) -> int:
-        """Increment the retry counter for a rejected verdict and return it. The
-        sweep binds (callback_query_id, attempt) into a fresh dedup key so the
-        retry creates a new turn instead of hitting the rejected one's dedup."""
-        with self._lock:
-            self._db.execute(
-                "UPDATE callbacks SET attempt = attempt + 1"
-                " WHERE account = ? AND callback_query_id = ?",
-                (account, callback_query_id),
-            )
-            row = self._db.execute(
-                "SELECT attempt FROM callbacks WHERE account = ? AND callback_query_id = ?",
-                (account, callback_query_id),
-            ).fetchone()
-            self._db.commit()
-        return int(row[0]) if row else 0
-
-    def pending_callbacks(self, limit: int = 100) -> list[dict[str, Any]]:
-        """Verdicts recorded but never handed to Muse (crash/timeout mid-submit)."""
+    def _callback_queue(self, notices: bool, limit: int,
+                        accounts: Iterable[str] | None) -> list[dict[str, Any]]:
+        where = ("notice_due <= ?" if notices else "submitted=0 AND next_check <= ?")
+        order = "notice_due" if notices else "next_check"
+        args: list[Any] = [time.time()]
+        if accounts is not None:
+            names = tuple(accounts)
+            if not names:
+                return []
+            where += " AND account IN (" + ",".join("?" for _ in names) + ")"
+            args.extend(names)
         with self._lock:
             rows = self._db.execute(
-                "SELECT * FROM callbacks WHERE submitted = 0 ORDER BY ts ASC LIMIT ?",
-                (limit,),
+                f"SELECT * FROM callbacks WHERE {where} ORDER BY {order}, ts, rowid LIMIT ?",
+                (*args, limit),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def pending_callbacks(self, limit: int = 100, *,
+                          accounts: Iterable[str] | None = None) -> list[dict[str, Any]]:
+        """Only due work: a rejected or in-flight old row cannot pin page one."""
+        return self._callback_queue(False, limit, accounts)
+
+    def pending_callback_notices(self, limit: int = 100, *,
+                                 accounts: Iterable[str] | None = None) -> list[dict[str, Any]]:
+        return self._callback_queue(True, limit, accounts)
+
+    def advance_callback(self, account: str, cq: str, *,
+                         finished_claim: str | None = None) -> dict[str, Any] | None:
+        """Reconcile the durable turn before deciding whether a dispatch is safe.
+
+        A non-None result owns one dispatch. A caller finishing its work may
+        reconcile early but must never claim more work here. submitted codes:
+        0 pending, 1 handed off, 2 ambiguous (never replay), 3 manual review.
+        """
+        now = time.time()
+        ident = (account, cq)
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._db.execute(
+                "SELECT * FROM callbacks WHERE account=? AND callback_query_id=?", ident,
+            ).fetchone()
+            if not row or row["submitted"] != 0:
+                return None
+            if finished_claim is not None:
+                if row["claim"] != finished_claim:
+                    return None
+            elif row["next_check"] > now:
+                return None
+
+            def update(fields: str, *args: Any) -> None:
+                self._db.execute("UPDATE callbacks SET " + fields +
+                                 " WHERE account=? AND callback_query_id=?", (*args, *ident))
+
+            if row["chat_id"] is None:
+                update("submitted=3, claim=NULL")
+                log.warning("[%s] approval %s has no chat route; manual review required",
+                            account, row["approval_id"])
+                return None
+            attempt = row["attempt"]
+            key = approval_dedup_id(cq, attempt)
+
+            def lookup(msg_id: int):
+                return self._db.execute(
+                    "SELECT turn_id, submit_state, status FROM turns WHERE account=?"
+                    " AND chat_id=? AND user_tg_msg_id=? ORDER BY created_at DESC LIMIT 1",
+                    (account, row["chat_id"], msg_id),
+                ).fetchone()
+
+            turn = lookup(key)
+            if not turn and attempt == 0 and row["msg_id"]:
+                turn = lookup(row["msg_id"])  # pre-v3.1.7 card key
+            if turn:
+                outcome = submit_outcome(turn["submit_state"], turn["status"])
+                if outcome == "unknown":
+                    terminal = 2
+                elif outcome == "acked":
+                    terminal = 1
+                elif outcome == "rejected":
+                    terminal = 0  # positive evidence Muse did NOT execute
+                elif finished_claim is not None or row["claim"]:
+                    # Handler exited, or its unrenewed lease expired with a
+                    # recorded but unacknowledged turn. Never replay it.
+                    terminal = 2
+                    self._db.execute(
+                        "UPDATE turns SET submit_state='unknown', status='unknown', updated_at=?"
+                        " WHERE turn_id=?", (now, turn["turn_id"]),
+                    )
+                else:
+                    update("next_check=?", now + CALLBACK_RETRY_BASE)
+                    return None
+                if terminal:
+                    update("submitted=?, claim=NULL, notice_due=?",
+                           terminal, now if terminal == 2 else None)
+                    if terminal == 2:
+                        self._db.execute(
+                            "INSERT INTO turn_events (turn_id, ts, kind, detail) VALUES (?,?,?,?)",
+                            (turn["turn_id"], now, "callback_unknown_terminal", row["approval_id"]),
+                        )
+                    return None
+
+            if turn or row["claim"]:
+                # Rejected turn, or an attempt that finished/expired before
+                # creating a turn. Rotate its fence even if wake failed early.
+                if attempt + 1 >= CALLBACK_MAX_ATTEMPTS:
+                    update("submitted=3, claim=NULL, notice_due=?", now)
+                    log.warning("[%s] approval %s exhausted its attempt budget; manual review required",
+                                account, row["approval_id"])
+                else:
+                    update("attempt=attempt+1, claim=NULL, next_check=?",
+                           now + CALLBACK_RETRY_BASE * (2 ** attempt))
+                return None
+
+            if attempt >= CALLBACK_MAX_ATTEMPTS:  # migrated unbounded v3.1.7 attempt
+                update("submitted=3, notice_due=?", now)
+                return None
+            token = uuid.uuid4().hex
+            update("claim=?, next_check=?", token, now + CALLBACK_CLAIM_LEASE)
+            return dict(row, claim=token, dedup_id=key)
+
+    def is_approval_turn(self, account: str, chat_id: int, msg_id: int | None) -> bool:
+        if not msg_id:
+            return False
+        if msg_id < 0:
+            return True
+        with self._lock:
+            return self._db.execute(
+                "SELECT 1 FROM callbacks WHERE account=? AND chat_id=? AND msg_id=? LIMIT 1",
+                (account, chat_id, msg_id),
+            ).fetchone() is not None
+
+    def renew_callback_claims(self, claims: dict[tuple[str, str], str]) -> None:
+        """Do not charge a live dispatch a retry merely for waiting on a busy chat."""
+        if claims:
+            now = time.time()
+            with self._lock, self._db:
+                self._db.executemany(
+                    "UPDATE callbacks SET next_check=? WHERE account=? AND callback_query_id=?"
+                    " AND claim=? AND submitted=0",
+                    [(now + CALLBACK_CLAIM_LEASE, *key, token) for key, token in claims.items()],
+                )
+
+    def claim_callback_notice(self, account: str, cq: str) -> dict[str, Any] | None:
+        """Lease Telegram delivery only; this state never enables a Muse submit."""
+        now = time.time()
+        with self._lock, self._db:
+            changed = self._db.execute(
+                "UPDATE callbacks SET notice_due=?, notice_attempt=notice_attempt+1"
+                " WHERE account=? AND callback_query_id=? AND submitted IN (2,3) AND notice_due<=?",
+                (now + CALLBACK_NOTICE_LEASE, account, cq, now),
+            ).rowcount
+            if changed:
+                return dict(self._db.execute(
+                    "SELECT * FROM callbacks WHERE account=? AND callback_query_id=?",
+                    (account, cq),
+                ).fetchone())
+            return None
+
+    def finish_callback_notice(self, account: str, cq: str, number: int, sent: bool) -> None:
+        # At-least-once: a crash after sendMessage but before COMMIT can repeat
+        # a warning, never a verdict. Telegram offers no sendMessage idempotency key.
+        due = None if sent else time.time() + min(3600, CALLBACK_RETRY_BASE * 2 ** min(number - 1, 4))
+        with self._lock, self._db:
+            self._db.execute(
+                "UPDATE callbacks SET notice_due=? WHERE account=? AND callback_query_id=?"
+                " AND notice_attempt=? AND notice_due IS NOT NULL",
+                (due, account, cq, number),
+            )
 
     # -- per-reply persistence ----------------------------------------------
     def save_reply(self, account: str, turn_id: str, reply: "Reply") -> None:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""On-demand multi-account Telegram gateway for Meta Muse Gadget SDK (v3.1.7).
+"""On-demand multi-account Telegram gateway for Meta Muse Gadget SDK (v3.1.8).
 
 Part of telegram-muse-bridge (Dual-Mode Architecture: In-VM Bridge + Gadget Gateway).
 
@@ -46,6 +46,9 @@ from muse_delivery import (
     DEFAULT_NO_EVENT_STALE_SEC,
     DEFAULT_TURN_MAX_SEC,
     SubscriptionHub,
+    StaleCallbackClaim,
+    approval_dedup_id,
+    submit_outcome,
     TaskStore,
     TurnView,
 )
@@ -330,18 +333,6 @@ def make_session_id(chat_id: int, thread_id: int | None, epoch: int = 0) -> str:
 # Marker on the machine-generated approval receipt. Reserved for the gateway:
 # any user-typed message starting with it is dropped (see _process_message).
 APPROVAL_RECEIPT_PREFIX = "[审批回执"
-
-
-def approval_dedup_id(callback_query_id: str, attempt: int) -> int:
-    """Stable negative dedup key for an approval verdict attempt.
-
-    Real Telegram message ids are positive, so a negative derived id can never
-    collide with a user message. Binding (callback_query_id, attempt) lets a
-    rejected verdict be re-submitted under a fresh key while the card's real
-    msg_id is still used for reply threading.
-    """
-    h = uuid.uuid5(uuid.NAMESPACE_URL, f"approval:{callback_query_id}:{attempt}").int
-    return -((h % 2_000_000_000) + 1)
 
 
 def split_telegram_text(text: str, limit: int = TG_MAX_CHARS) -> list[str]:
@@ -873,6 +864,7 @@ class Gateway:
         self.sessions_state: dict[str, dict[str, Any]] = {}
         self.store = TaskStore(cfg.turn_db)
         self.session_locks: dict[str, asyncio.Lock] = {}
+        self._callback_claims: dict[tuple[str, str], str] = {}
         self._handler_tasks: set[asyncio.Task] = set()
         self._load_state()
 
@@ -1412,7 +1404,7 @@ class Gateway:
 
         if base_cmd in ("/start", "/help"):
             help_text = (
-                f"Muse 按需唤醒网关 v3.1.7 · 账号 {rt.cfg.name}\n\n"
+                f"Muse 按需唤醒网关 v3.1.8 · 账号 {rt.cfg.name}\n\n"
                 "直接发文字、图片或文件（≤20 MiB）即可自动唤醒 Muse 并对话，空闲后自动断连休眠。\n云 VM 休眠后首次唤醒需 2–10 分钟（冷启动），等待期间我会持续更新进度。\n"
                 "文件会下载到本机 inbox，并把绝对路径交给 Muse 用 file.read / system.run 读取。\n"
                 "可用命令（不会唤醒 Muse）：\n"
@@ -1474,7 +1466,7 @@ class Gateway:
             return
         state = existing.get("submit_state")
         status = existing.get("status")
-        if state == "acked" or status in ("submitted", "running", "resumed", "finished", "empty"):
+        if submit_outcome(state, status) == "acked":
             try:
                 on_submitted(existing["turn_id"])
             except Exception:
@@ -1487,6 +1479,7 @@ class Gateway:
     async def _process_message(
         self, rt: AccountRuntime, msg: dict[str, Any], internal: bool = False,
         upd_id: int | None = None, on_submitted=None, dedup_msg_id: int | None = None,
+        callback_claim: tuple[str, str] | None = None,
     ) -> None:
         if not self._is_authorized(msg):
             log.debug("[%s] DROP unauthorized message from %s", rt.cfg.name, msg.get("from", {}).get("id"))
@@ -1675,6 +1668,7 @@ class Gateway:
                         chat_id=chat_id,
                         thread_id=thread_id,
                         user_tg_msg_id=dedup_id,
+                        callback_claim=callback_claim,
                     )
                     # The request is now on disk: a crash from here on is handled
                     # by _resume_open_turns(), so Telegram may forget the update.
@@ -1699,37 +1693,42 @@ class Gateway:
                     self.store.update(turn_id, status="submitting")
                     log.info("[%s] turn %s start chat=%s session=%s",
                              rt.cfg.name, turn_id[:8], chat_id, session_id or "main")
-                    ok, err = await driver.submit(
-                        outbound_text,
-                        image=image_payload,
-                        ready_timeout=float(rt.cfg.wake_timeout_sec),
-                    )
-                    if ok:
-                        self.store.update(
-                            turn_id,
-                            meta=json.dumps({"status_msg_id": notifier.status_msg_id}),
+                    try:
+                        ok, err = await driver.submit(
+                            outbound_text,
+                            image=image_payload,
+                            ready_timeout=float(rt.cfg.wake_timeout_sec),
                         )
-                        # The verdict/request has actually reached Muse: let the
-                        # caller (approval outbox) mark itself submitted now, not
-                        # after the whole possibly hour-long turn runs.
-                        if on_submitted is not None:
-                            try:
-                                on_submitted(turn_id)
-                            except Exception:
-                                log.warning("[%s] on_submitted hook failed", rt.cfg.name)
-                    if not ok:
-                        if notifier.status_msg_id is not None:
-                            await notifier.set_status(f"⚠️ {err}")
-                        else:
-                            await rt.tg.send_message(
-                                chat_id,
-                                f"⚠️ {err}",
-                                reply_to_message_id=reply_to,
-                                thread_id=thread_id,
+                        if ok:
+                            self.store.update(
+                                turn_id,
+                                meta=json.dumps({"status_msg_id": notifier.status_msg_id}),
                             )
-                        return
+                            # The verdict/request has actually reached Muse: let the
+                            # caller (approval outbox) mark itself submitted now, not
+                            # after the whole possibly hour-long turn runs.
+                            if on_submitted is not None:
+                                try:
+                                    on_submitted(turn_id)
+                                except Exception:
+                                    log.warning("[%s] on_submitted hook failed", rt.cfg.name)
+                        if not ok:
+                            if callback_claim is not None:
+                                return  # outbox records rejection/unknown and owns the notice
+                            if notifier.status_msg_id is not None:
+                                await notifier.set_status(f"⚠️ {err}")
+                            else:
+                                await rt.tg.send_message(
+                                    chat_id,
+                                    f"⚠️ {err}",
+                                    reply_to_message_id=reply_to,
+                                    thread_id=thread_id,
+                                )
+                            return
 
-                    status = await driver.run()
+                        status = await driver.run()
+                    finally:
+                        await driver.close_tracking()
                     reply_text = view.joined_text()
                     rt.last_active_at = time.monotonic()
                     log.info("[%s] turn %s end status=%s chars=%d task=%s",
@@ -1745,7 +1744,11 @@ class Gateway:
                                 rt, chat_id, thread_id, msg_id, "assistant", reply_text
                             )
                         )
+            except StaleCallbackClaim:
+                return  # another worker has already recovered this lease
             except TimeoutError as exc:
+                if callback_claim is not None:
+                    raise  # let the approval budget handle pre-turn wake failures
                 log.warning("[%s] Wake timed out: %s", rt.cfg.name, exc)
                 if wake_notice_id is not None:
                     await rt.tg.delete_message(chat_id, wake_notice_id)
@@ -1881,24 +1884,14 @@ class Gateway:
         }
         if thread_id is not None:
             synthetic["message_thread_id"] = thread_id
-        # Mark the outbox submitted only when the verdict actually reaches Muse
-        # (submit acked), via the on_submitted hook — not merely because a turn
-        # row exists. A rejected/unknown submit leaves it pending for the sweep.
-        cq_key = str(cq_id) if cq_id else None
-        account = rt.cfg.name
-
-        def _mark_submitted(_turn_id: str) -> None:
-            if cq_key:
-                self.store.mark_callback_submitted(account, cq_key)
-
-        # Pass upd_id so the watermark advances at create_turn, not after the
-        # whole (possibly hour-long) approval turn runs. Bind the dedup key to
-        # (callback_query_id, attempt=0) so a later rejected retry can use a
-        # fresh key; the card's real msg_id still anchors the reply.
-        await self._process_message(
-            rt, synthetic, internal=True, upd_id=upd_id, on_submitted=_mark_submitted,
-            dedup_msg_id=approval_dedup_id(cq_key, 0) if cq_key else None,
-        )
+        if cq_id:
+            cq = str(cq_id)
+            claim = self.store.advance_callback(rt.cfg.name, cq)
+            if claim is not None:
+                await self._run_callback_claim(rt, claim, synthetic, upd_id)
+        else:
+            # Legacy synthetic callbacks without a Telegram query id.
+            await self._process_message(rt, synthetic, internal=True, upd_id=upd_id)
         self._confirm_update(rt.cfg.name, upd_id)
 
     async def _poll_account(self, rt: AccountRuntime) -> None:
@@ -2008,51 +2001,25 @@ class Gateway:
         transcript is complete, and we never resend: a resent request would run
         the task twice.
         """
-        await self._redeliver_pending()
-        # Re-deliver approval verdicts stranded by a crash immediately, rather
-        # than waiting a full 300s sweep period.
-        try:
-            await self._sweep_pending_callbacks()
-        except Exception:
-            log.warning("startup callback sweep failed", exc_info=True)
-        rows = self.store.open_turns()
-        if not rows:
-            return
+        # Classify the restart snapshot before any network await or callback
+        # dispatch can create fresh turns. Start every live observer first.
         by_name = {rt.cfg.name: rt for rt in self.runtimes}
-        live = [r for r in rows if r.get("status") in ("submitted", "resumed")]
-        unknown = [r for r in rows if r.get("status") not in ("submitted", "resumed")]
-        for row in unknown:
-            self.store.update(row["turn_id"], status="unknown")
-            self.store.event(
-                row["turn_id"], "restart_unknown",
-                {"submit_state": row.get("submit_state"), "status": row.get("status")},
-            )
-            # The offset was confirmed when the turn row was written, so Telegram
-            # will not resend this update. If the crash came before Muse
-            # acknowledged it, the request is gone: say so instead of staying
-            # silent. Resubmitting would risk running the task twice.
-            rt = by_name.get(row.get("account"))
-            try:
-                meta = json.loads(row.get("meta") or "{}")
-            except Exception:
-                meta = {}
-            if (
-                rt is not None
-                and row.get("chat_id") is not None
-                and not meta.get("unknown_notified")
-            ):
-                try:
-                    await rt.tg.send_message(
-                        int(row["chat_id"]),
-                        "⚠️ 网关重启时上一条消息还没确认送达 Muse，可能已经丢了，请重新发一次。",
-                        thread_id=row.get("thread_id"),
-                    )
-                except Exception as exc:
-                    log.warning("[%s] could not notify unknown turn %s: %s",
-                                row.get("account"), row["turn_id"][:8], exc)
-                    continue
-                meta["unknown_notified"] = True
-                self.store.update(row["turn_id"], meta=json.dumps(meta))
+        unknown = []
+        live = []
+        for row in self.store.open_turns():
+            if row["account"] not in by_name:
+                continue
+            outcome = submit_outcome(row["submit_state"], row["status"])
+            if outcome == "acked":
+                if by_name[row["account"]].hub is not None and self.store.recover_turn_status(row, "resumed"):
+                    live.append(row)
+            elif outcome == "rejected":
+                self.store.recover_turn_status(row, "failed")
+            elif self.store.recover_turn_status(row, "unknown"):
+                self.store.event(row["turn_id"], "restart_unknown",
+                                 {"submit_state": row["submit_state"], "status": row["status"]})
+                if not self.store.is_approval_turn(row["account"], row["chat_id"], row["user_tg_msg_id"]):
+                    unknown.append(row)  # approval warnings belong to the callback notice queue
         for row in live:
             rt = by_name.get(row.get("account"))
             if rt is None or rt.hub is None:
@@ -2081,13 +2048,45 @@ class Gateway:
                 no_event_stale_sec=self.cfg.no_event_stale_sec,
                 turn_max_sec=self.cfg.turn_max_sec,
             )
-            self.store.update(turn_id, status="resumed")
             log.info("[%s] resuming turn %s after restart", rt.cfg.name, turn_id[:8])
+            task = asyncio.create_task(self._drive_resumed(driver, rt))
+            self._handler_tasks.add(task)
+            task.add_done_callback(self._handler_tasks.discard)
+
+        # Driver.run owns the progress line. A slow Telegram notice or reply
+        # cannot hold up another turn's subscription attach on restart.
+        try:
+            await self._sweep_pending_callbacks()
+        except Exception:
+            log.warning("startup callback sweep failed", exc_info=True)
+        await self._redeliver_pending()
+        for row in unknown:
+            # The offset was confirmed when the turn row was written, so Telegram
+            # will not resend this update. If the crash came before Muse
+            # acknowledged it, the request is gone: say so instead of staying
+            # silent. Resubmitting would risk running the task twice.
+            rt = by_name.get(row.get("account"))
             try:
-                await notifier.ensure_status("已恢复跟踪（重启期间的增量丢失）")
+                meta = json.loads(row.get("meta") or "{}")
             except Exception:
-                pass
-            asyncio.create_task(self._drive_resumed(driver, rt))
+                meta = {}
+            if (
+                rt is not None
+                and row.get("chat_id") is not None
+                and not meta.get("unknown_notified")
+            ):
+                try:
+                    await rt.tg.send_message(
+                        int(row["chat_id"]),
+                        "⚠️ 网关重启时上一条消息还没确认送达 Muse，可能已经丢了，请重新发一次。",
+                        thread_id=row.get("thread_id"),
+                    )
+                except Exception as exc:
+                    log.warning("[%s] could not notify unknown turn %s: %s",
+                                row.get("account"), row["turn_id"][:8], exc)
+                    continue
+                meta["unknown_notified"] = True
+                self.store.update(row["turn_id"], meta=json.dumps(meta))
 
     async def _redeliver_pending(self) -> None:
         """Republish text that was received but never reached Telegram.
@@ -2173,99 +2172,88 @@ class Gateway:
             log.info("[%s] redelivered turn %s after restart (%d chars)",
                      rt.cfg.name, row["turn_id"][:8], len(text))
 
-    async def _sweep_pending_callbacks(self) -> None:
-        """Re-deliver approval verdicts recorded but never handed to Muse.
+    async def _notify_callback(self, rt: AccountRuntime, cq: str) -> None:
+        account = rt.cfg.name
+        row = self.store.claim_callback_notice(account, cq)
+        if row is None:
+            return
+        approval = row["approval_id"]
+        if row["submitted"] == 2:
+            message = (f"⚠️ 审批 {approval} 的提交结果未知，可能已经执行。"
+                       "网关不会自动重发。请先在 Muse 核对，不要直接重复审批。")
+        else:
+            message = (f"⚠️ 审批 {approval} 未能确认送达，已停止自动重试。"
+                       "请在 Muse 核对该审批的当前状态，再决定是否手动处理。")
+        try:
+            await rt.tg.send_message(int(row["chat_id"]), message, thread_id=row["thread_id"])
+        except Exception:
+            self.store.finish_callback_notice(account, cq, row["notice_attempt"], False)
+            log.warning("[%s] approval %s: Telegram warning pending; will retry notice only",
+                        account, approval, exc_info=True)
+        else:
+            self.store.finish_callback_notice(account, cq, row["notice_attempt"], True)
 
-        State-aware: a dedup hit only closes the outbox when the verdict reached
-        Muse (acked/submitted/...). An in-flight turn stays pending. A rejected
-        verdict is retried under a fresh (callback_query_id, attempt) dedup key.
-        An unknown submit is terminalized (it may have run) and the chat is
-        notified, so it never auto-retries nor sweeps forever.
-        """
+    async def _run_callback_claim(self, rt: AccountRuntime, row: dict[str, Any],
+                                  msg: dict[str, Any], upd_id: int | None = None) -> None:
+        account, cq, token = row["account"], row["callback_query_id"], row["claim"]
+        self._callback_claims[account, cq] = token
+
+        def on_submitted(_turn_id: str) -> None:
+            self.store.mark_callback_submitted(account, cq)
+
+        try:
+            await self._process_message(
+                rt, msg, internal=True, upd_id=upd_id, on_submitted=on_submitted,
+                dedup_msg_id=row["dedup_id"], callback_claim=(cq, token),
+            )
+        except Exception:
+            # The outbox owns recovery, including failures before create_turn.
+            log.warning("[%s] approval %s dispatch failed (attempt %d)",
+                        account, row["approval_id"], row["attempt"] + 1, exc_info=True)
+        finally:
+            if self._callback_claims.get((account, cq)) == token:
+                self._callback_claims.pop((account, cq), None)
+            self.store.advance_callback(account, cq, finished_claim=token)
+        await self._notify_callback(rt, cq)
+
+    async def _sweep_pending_callbacks(self) -> None:
+        """Reconcile due verdicts; deliver terminal warnings on a separate queue."""
         by_name = {rt.cfg.name: rt for rt in self.runtimes}
-        for row in self.store.pending_callbacks():
-            rt = by_name.get(row.get("account"))
-            if rt is None:
+        self.store.renew_callback_claims(self._callback_claims)
+        for pending in self.store.pending_callbacks(accounts=by_name):
+            account, cq = pending["account"], pending["callback_query_id"]
+            rt = by_name[account]
+            row = self.store.advance_callback(account, cq)
+            if row is None:
                 continue
-            chat_id = row.get("chat_id")
-            if chat_id is None:
-                log.warning("[%s] pending callback %s has no chat_id (legacy row); "
-                            "needs manual review", rt.cfg.name, row["callback_query_id"])
-                continue
-            account = row["account"]
-            cq_key = row["callback_query_id"]
-            attempt = int(row.get("attempt") or 0)
-            key_id = approval_dedup_id(cq_key, attempt)
-            existing = self.store.turn_by_user_msg(account, int(chat_id), key_id)
-            if existing is None and attempt == 0 and (row.get("msg_id") or 0):
-                # Pre-v3.1.7 turns were keyed by the real card msg_id; recognise
-                # them so an upgrade does not re-deliver an already-handled verdict.
-                existing = self.store.turn_by_user_msg(
-                    account, int(chat_id), int(row["msg_id"])
-                )
-            if existing is not None:
-                state = existing.get("submit_state")
-                status = existing.get("status")
-                if state == "acked" or status in (
-                    "submitted", "running", "resumed", "finished", "empty"
-                ):
-                    self.store.mark_callback_submitted(account, cq_key)
-                    continue
-                if state == "unknown" or status == "unknown":
-                    # May have run: never auto-retry. Terminalize + notify.
-                    self.store.mark_callback_unknown(account, cq_key)
-                    self.store.event(existing["turn_id"], "callback_unknown_terminal",
-                                     {"approval_id": row.get("approval_id")})
-                    try:
-                        await rt.tg.send_message(
-                            int(chat_id),
-                            f"⚠️ 审批 {row.get('approval_id')} 的提交结果未知（可能已执行），"
-                            "为避免重复执行不再自动重试，请人工核对后决定是否重发。",
-                            thread_id=row.get("thread_id"),
-                        )
-                    except Exception:
-                        log.warning("[%s] failed to notify unknown approval %s",
-                                    account, row.get("approval_id"))
-                    continue
-                if state == "rejected" or status == "failed":
-                    # Muse explicitly did not run it: safe to retry under a new key.
-                    attempt = self.store.bump_callback_attempt(account, cq_key)
-                    key_id = approval_dedup_id(cq_key, attempt)
-                else:
-                    # submitting / pending: still in flight, wait for next sweep.
-                    continue
-            msg_id = row.get("msg_id") or 0
             synthetic: dict[str, Any] = {
-                "message_id": int(msg_id),
-                "chat": {"id": int(chat_id)},
-                "from": {"id": row.get("actor") or ""},
+                "message_id": row["msg_id"] or 0,
+                "chat": {"id": row["chat_id"]},
+                "from": {"id": row["actor"]},
                 "text": (
                     f"{APPROVAL_RECEIPT_PREFIX} · 网关注入]\n"
-                    f"approval_id: {row.get('approval_id')}\n"
-                    f"verdict: {row.get('verdict')}\n"
-                    f"decided_by: {row.get('actor')}\n"
+                    f"approval_id: {row['approval_id']}\n"
+                    f"verdict: {row['verdict']}\n"
+                    f"decided_by: {row['actor']}\n"
                     "source: telegram_inline_keyboard\n"
-                    "note: 本消息由网关依据 Telegram 按钮回调机器生成，用户无法伪造"
-                    "（网关会丢弃用户手打的同前缀文本）。请据此继续或终止对应计划。"
+                    "note: 本消息由网关根据 Telegram 按钮回调合成生成，用户无法伪造。"
+                    "（网关会丢弃用户手打的同前缀文本。）请据此继续或终止对应计划。"
                 ),
             }
-            if row.get("thread_id") is not None:
+            if row["thread_id"] is not None:
                 synthetic["message_thread_id"] = row["thread_id"]
-
-            def _mark(_turn_id: str, _a: str = account, _c: str = cq_key) -> None:
-                self.store.mark_callback_submitted(_a, _c)
-
-            # Run each re-delivery as its own task so a long approval turn does
-            # not stall the redelivery loop or other pending callbacks. The hook
-            # marks submitted at ack time, not after the whole turn.
-            task = asyncio.create_task(
-                self._process_message(rt, synthetic, internal=True, on_submitted=_mark,
-                                      dedup_msg_id=key_id)
-            )
+            task = asyncio.create_task(self._run_callback_claim(rt, row, synthetic))
             self._handler_tasks.add(task)
             task.add_done_callback(self._handler_tasks.discard)
-            log.info("[%s] re-delivering pending approval %s (attempt %d)",
-                     rt.cfg.name, row.get("approval_id"), attempt)
+
+        # One unreachable chat must not serialize the entire batch. Acquire
+        # each short send lease only after obtaining a concurrency slot.
+        slots = asyncio.Semaphore(4)
+        async def notify(pending: dict[str, Any]) -> None:
+            async with slots:
+                await self._notify_callback(by_name[pending["account"]], pending["callback_query_id"])
+        notices = self.store.pending_callback_notices(accounts=by_name)
+        await asyncio.gather(*(notify(row) for row in notices))
 
     async def _redelivery_loop(self) -> None:
         while not self.stop_event.is_set():
@@ -2292,12 +2280,15 @@ class Gateway:
                     await driver.resume()
                     await driver.run()
                 finally:
-                    rt.in_flight -= 1
+                    try:
+                        await driver.close_tracking()
+                    finally:
+                        rt.in_flight -= 1
         except Exception:
             log.exception("[%s] resumed turn %s failed", rt.cfg.name, driver.turn_id[:8])
     async def run(self) -> None:
         log.info(
-            "Gateway v3.1.7 starting (HTML renderer: %s, fence splitter: %s)",
+            "Gateway v3.1.8 starting (HTML renderer: %s, fence splitter: %s)",
             "enabled" if _MD_TO_HTML is not None else "fallback-plain",
             "enabled" if _FENCE_SPLIT_TEXT is not None else "fallback-basic",
         )
@@ -2334,9 +2325,9 @@ class Gateway:
                 store=self.store,
             )
 
-        tasks = [asyncio.create_task(self._poll_account(rt)) for rt in self.runtimes]
+        tasks = [asyncio.create_task(self._resume_open_turns())]
+        tasks.extend(asyncio.create_task(self._poll_account(rt)) for rt in self.runtimes)
         tasks.append(asyncio.create_task(self._idle_watchdog()))
-        tasks.append(asyncio.create_task(self._resume_open_turns()))
         tasks.append(asyncio.create_task(self._redelivery_loop()))
 
         # 本机语音入口：voicepilot-turns -> 本 Unix Socket -> 多吉咖啡/duoji
@@ -2371,7 +2362,7 @@ class Gateway:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="On-demand Telegram gateway for Meta Muse Gadget SDK (v3.1.7)")
+    parser = argparse.ArgumentParser(description="On-demand Telegram gateway for Meta Muse Gadget SDK (v3.1.8)")
     parser.add_argument("--config", required=True, help="Path to JSON config file")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
     args = parser.parse_args()
