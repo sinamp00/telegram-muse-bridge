@@ -235,12 +235,37 @@ class ReplyPersistenceTest(unittest.TestCase):
             rows = store.undelivered_replies()
             self.assertEqual([r["muse_msg_id"] for r in rows], ["m-1"])
             self.assertFalse(store.was_delivered("t", "m-1"))
-            # leading chars sent -> only the unsent suffix remains; full length clears it
-            store.note_partial_sent("t", "m-1", 2)
-            self.assertEqual(store.undelivered_replies()[0]["sent_chars"], 2)
-            store.note_partial_sent("t", "m-1", len("半截正文"))
+            # leading text sent -> only the unsent suffix remains; full prefix clears it
+            store.note_partial_sent("t", "m-1", "半截")
+            self.assertEqual(store.undelivered_replies()[0]["sent_prefix"], "半截")
+            store.note_partial_sent("t", "m-1", "半截正文")
             self.assertEqual(store.undelivered_replies(), [])
             self.assertFalse(store.was_delivered("t", "m-1"))
+            store.close()
+
+    def test_partial_prefix_coordinate_matches_raw_text(self) -> None:
+        """P0-3: sent_prefix is stored in raw-text coordinates; a body that no
+        longer starts with the sent prefix resets it instead of mis-slicing."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            store = TaskStore(str(Path(tmp) / "t.sqlite3"))
+            turn_id = store.create_turn(
+                account="t", session_id=None, session_key="1",
+                chat_id=1, thread_id=None, user_tg_msg_id=1,
+            )
+            store.save_reply("t", turn_id, Reply("m-1", "  abc", "", False, True))
+            store.update(turn_id, status="finished")
+            store.note_partial_sent("t", "m-1", "abc")  # stripped text actually sent
+            row = store.undelivered_replies()[0]
+            full = row["text"]
+            prefix = row["sent_prefix"]
+            # raw body "  abc" does not start with "abc" -> prefix reset, full republish
+            self.assertEqual(prefix, "")
+            self.assertEqual(full[len(prefix):].strip(), "abc")
+            # a matching prefix slices correctly
+            store.save_reply("t", turn_id, Reply("m-1", "abcdef", "", False, True))
+            store.note_partial_sent("t", "m-1", "abc")
+            row = store.undelivered_replies()[0]
+            self.assertEqual(row["text"][len(row["sent_prefix"]):], "def")
             store.close()
 
     def test_confirm_after_exception_does_not_pin_watermark(self) -> None:

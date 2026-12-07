@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""On-demand multi-account Telegram gateway for Meta Muse Gadget SDK (v3.1.4).
+"""On-demand multi-account Telegram gateway for Meta Muse Gadget SDK (v3.1.5).
 
 Part of telegram-muse-bridge (Dual-Mode Architecture: In-VM Bridge + Gadget Gateway).
 
@@ -1400,7 +1400,7 @@ class Gateway:
 
         if base_cmd in ("/start", "/help"):
             help_text = (
-                f"Muse 按需唤醒网关 v3.1.4 · 账号 {rt.cfg.name}\n\n"
+                f"Muse 按需唤醒网关 v3.1.5 · 账号 {rt.cfg.name}\n\n"
                 "直接发文字、图片或文件（≤20 MiB）即可自动唤醒 Muse 并对话，空闲后自动断连休眠。\n云 VM 休眠后首次唤醒需 2–10 分钟（冷启动），等待期间我会持续更新进度。\n"
                 "文件会下载到本机 inbox，并把绝对路径交给 Muse 用 file.read / system.run 读取。\n"
                 "可用命令（不会唤醒 Muse）：\n"
@@ -1451,7 +1451,7 @@ class Gateway:
 
     async def _process_message(
         self, rt: AccountRuntime, msg: dict[str, Any], internal: bool = False,
-        upd_id: int | None = None,
+        upd_id: int | None = None, on_submitted=None,
     ) -> None:
         if not self._is_authorized(msg):
             log.debug("[%s] DROP unauthorized message from %s", rt.cfg.name, msg.get("from", {}).get("id"))
@@ -1489,7 +1489,12 @@ class Gateway:
                 self._confirm_update(rt.cfg.name, upd_id)
                 return
 
-        outcome, cleaned_text = self.route_group_message(rt, msg, raw_text)
+        # Internal approval receipts must never be consumed as group ambient
+        # context; they are a direct verdict destined for Muse.
+        if internal:
+            outcome, cleaned_text = "DIRECT", raw_text
+        else:
+            outcome, cleaned_text = self.route_group_message(rt, msg, raw_text)
         if outcome == "AMBIENT":
             sender = (
                 msg.get("from", {}).get("username")
@@ -1661,6 +1666,14 @@ class Gateway:
                             turn_id,
                             meta=json.dumps({"status_msg_id": notifier.status_msg_id}),
                         )
+                        # The verdict/request has actually reached Muse: let the
+                        # caller (approval outbox) mark itself submitted now, not
+                        # after the whole possibly hour-long turn runs.
+                        if on_submitted is not None:
+                            try:
+                                on_submitted(turn_id)
+                            except Exception:
+                                log.warning("[%s] on_submitted hook failed", rt.cfg.name)
                     if not ok:
                         if notifier.status_msg_id is not None:
                             await notifier.set_status(f"⚠️ {err}")
@@ -1825,20 +1838,21 @@ class Gateway:
         }
         if thread_id is not None:
             synthetic["message_thread_id"] = thread_id
+        # Mark the outbox submitted only when the verdict actually reaches Muse
+        # (submit acked), via the on_submitted hook — not merely because a turn
+        # row exists. A rejected/unknown submit leaves it pending for the sweep.
+        cq_key = str(cq_id) if cq_id else None
+        account = rt.cfg.name
+
+        def _mark_submitted(_turn_id: str) -> None:
+            if cq_key:
+                self.store.mark_callback_submitted(account, cq_key)
+
         # Pass upd_id so the watermark advances at create_turn, not after the
         # whole (possibly hour-long) approval turn runs.
-        await self._process_message(rt, synthetic, internal=True, upd_id=upd_id)
-        # The verdict is durable once its turn exists on disk (resume/redelivery
-        # recover it from there). Mark the outbox row submitted only then, so a
-        # crash before create_turn leaves it pending for the sweep to re-deliver.
-        if cq_id and chat_id is not None:
-            try:
-                if self.store.turn_by_user_msg(
-                    rt.cfg.name, int(chat_id), int(msg_id) if msg_id is not None else 0
-                ):
-                    self.store.mark_callback_submitted(rt.cfg.name, str(cq_id))
-            except Exception:
-                log.warning("[%s] could not mark callback %s submitted", rt.cfg.name, cq_id)
+        await self._process_message(
+            rt, synthetic, internal=True, upd_id=upd_id, on_submitted=_mark_submitted
+        )
         self._confirm_update(rt.cfg.name, upd_id)
 
     async def _poll_account(self, rt: AccountRuntime) -> None:
@@ -1949,6 +1963,12 @@ class Gateway:
         the task twice.
         """
         await self._redeliver_pending()
+        # Re-deliver approval verdicts stranded by a crash immediately, rather
+        # than waiting a full 300s sweep period.
+        try:
+            await self._sweep_pending_callbacks()
+        except Exception:
+            log.warning("startup callback sweep failed", exc_info=True)
         rows = self.store.open_turns()
         if not rows:
             return
@@ -2037,10 +2057,13 @@ class Gateway:
             if rt is None:
                 continue
             full = row.get("text") or ""
-            sent = int(row.get("sent_chars") or 0)
-            # Only the unsent suffix: a partial whose leading chars already
-            # reached Telegram must not be republished from the start.
-            text = full[sent:].strip()
+            prefix = row.get("sent_prefix") or ""
+            if prefix and not full.startswith(prefix):
+                prefix = ""
+            # Only the unsent suffix, in the raw-text coordinate system: a
+            # partial whose leading text already reached Telegram must not be
+            # republished from the start, and a stale prefix resets cleanly.
+            text = full[len(prefix):].strip()
             done = bool(row.get("done"))
             if not text:
                 if done:
@@ -2063,13 +2086,13 @@ class Gateway:
             if done:
                 self.store.note_delivered(row["account"], row["muse_msg_id"], row["turn_id"])
             else:
-                self.store.note_partial_sent(row["account"], row["muse_msg_id"], len(full))
+                self.store.note_partial_sent(row["account"], row["muse_msg_id"], full.strip())
             self.store.event(
                 row["turn_id"], "redelivered_after_restart",
-                {"id": row["muse_msg_id"], "chars": len(text), "suffix_from": sent},
+                {"id": row["muse_msg_id"], "chars": len(text), "suffix_from": len(prefix)},
             )
             log.info("[%s] redelivered %s of turn %s (%d chars, suffix from %d)",
-                     rt.cfg.name, row["muse_msg_id"], row["turn_id"][:8], len(text), sent)
+                     rt.cfg.name, row["muse_msg_id"], row["turn_id"][:8], len(text), len(prefix))
 
         # Legacy fallback: turns written before per-reply persistence existed.
         for row in self.store.undelivered_finished():
@@ -2119,10 +2142,12 @@ class Gateway:
                 continue
             chat_id = row.get("chat_id")
             if chat_id is None:
-                self.store.mark_callback_submitted(row["account"], row["callback_query_id"])
+                # Pre-outbox migrated row with no delivery coordinates: it cannot
+                # be re-delivered blindly. Surface it instead of silently closing.
+                log.warning("[%s] pending callback %s has no chat_id (legacy row); "
+                            "needs manual review", rt.cfg.name, row["callback_query_id"])
                 continue
             msg_id = row.get("msg_id") or 0
-            approved = row.get("verdict") == "approve"
             synthetic: dict[str, Any] = {
                 "message_id": int(msg_id),
                 "chat": {"id": int(chat_id)},
@@ -2139,15 +2164,21 @@ class Gateway:
             }
             if row.get("thread_id") is not None:
                 synthetic["message_thread_id"] = row["thread_id"]
-            try:
-                await self._process_message(rt, synthetic, internal=True)
-                if self.store.turn_by_user_msg(row["account"], int(chat_id), int(msg_id)):
-                    self.store.mark_callback_submitted(row["account"], row["callback_query_id"])
-                    log.info("[%s] re-delivered pending approval %s",
-                             rt.cfg.name, row.get("approval_id"))
-            except Exception:
-                log.warning("[%s] could not re-deliver pending callback %s",
-                            rt.cfg.name, row["callback_query_id"], exc_info=True)
+            account = row["account"]
+            cq_key = row["callback_query_id"]
+
+            def _mark(_turn_id: str, _a: str = account, _c: str = cq_key) -> None:
+                self.store.mark_callback_submitted(_a, _c)
+
+            # Run each re-delivery as its own task so a long approval turn does
+            # not stall the redelivery loop or other pending callbacks. The hook
+            # marks submitted at ack time, not after the whole turn.
+            task = asyncio.create_task(
+                self._process_message(rt, synthetic, internal=True, on_submitted=_mark)
+            )
+            self._handler_tasks.add(task)
+            task.add_done_callback(self._handler_tasks.discard)
+            log.info("[%s] re-delivering pending approval %s", rt.cfg.name, row.get("approval_id"))
 
     async def _redelivery_loop(self) -> None:
         while not self.stop_event.is_set():
@@ -2179,7 +2210,7 @@ class Gateway:
             log.exception("[%s] resumed turn %s failed", rt.cfg.name, driver.turn_id[:8])
     async def run(self) -> None:
         log.info(
-            "Gateway v3.1.4 starting (HTML renderer: %s, fence splitter: %s)",
+            "Gateway v3.1.5 starting (HTML renderer: %s, fence splitter: %s)",
             "enabled" if _MD_TO_HTML is not None else "fallback-plain",
             "enabled" if _FENCE_SPLIT_TEXT is not None else "fallback-basic",
         )
@@ -2253,7 +2284,7 @@ class Gateway:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="On-demand Telegram gateway for Meta Muse Gadget SDK (v3.1.4)")
+    parser = argparse.ArgumentParser(description="On-demand Telegram gateway for Meta Muse Gadget SDK (v3.1.5)")
     parser.add_argument("--config", required=True, help="Path to JSON config file")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
     args = parser.parse_args()

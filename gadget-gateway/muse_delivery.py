@@ -497,6 +497,10 @@ class TaskStore:
             self._db.execute(
                 "ALTER TABLE turn_replies ADD COLUMN sent_chars INTEGER NOT NULL DEFAULT 0"
             )
+        if "sent_prefix" not in rcols:
+            self._db.execute(
+                "ALTER TABLE turn_replies ADD COLUMN sent_prefix TEXT NOT NULL DEFAULT ''"
+            )
         ccols = {row[1] for row in self._db.execute("PRAGMA table_info(callbacks)")}
         for col, decl in (
             ("submitted", "INTEGER NOT NULL DEFAULT 0"),
@@ -716,20 +720,28 @@ class TaskStore:
                 " VALUES (?,?,?,?,?,?)"
                 " ON CONFLICT(account, muse_msg_id) DO UPDATE SET"
                 " text=excluded.text, done=excluded.done, updated_at=excluded.updated_at,"
-                " turn_id=excluded.turn_id",
+                " turn_id=excluded.turn_id,"
+                # If the body no longer starts with what we already sent, the old
+                # prefix is meaningless: reset it so the sweep republishes cleanly
+                # instead of slicing at a stale coordinate.
+                " sent_prefix=CASE WHEN instr(excluded.text, turn_replies.sent_prefix)=1"
+                "   THEN turn_replies.sent_prefix ELSE '' END,"
+                " sent_chars=CASE WHEN instr(excluded.text, turn_replies.sent_prefix)=1"
+                "   THEN turn_replies.sent_chars ELSE 0 END",
                 (account, turn_id, reply.message_id, reply.text,
                  1 if reply.done else 0, time.time()),
             )
             self._db.commit()
 
-    def note_partial_sent(self, account: str, muse_msg_id: str, chars: int) -> None:
-        """Record how many leading chars of a body already reached Telegram, so
-        resume/sweep only publish the unsent suffix instead of the whole text."""
+    def note_partial_sent(self, account: str, muse_msg_id: str, prefix: str) -> None:
+        """Record the exact text already published for a body. Storing the prefix
+        (not a char count) keeps the coordinate system consistent with the raw
+        body: the suffix is only sliced when the body still starts with it."""
         with self._lock:
             self._db.execute(
-                "UPDATE turn_replies SET sent_chars = MAX(sent_chars, ?)"
+                "UPDATE turn_replies SET sent_prefix = ?, sent_chars = ?"
                 " WHERE account = ? AND muse_msg_id = ?",
-                (chars, account, muse_msg_id),
+                (prefix, len(prefix), account, muse_msg_id),
             )
             self._db.commit()
 
@@ -759,17 +771,33 @@ class TaskStore:
         marks = ",".join("?" for _ in ("finished", "empty", "abandoned"))
         with self._lock:
             rows = self._db.execute(
-                "SELECT r.account, r.turn_id, r.muse_msg_id, r.text, r.done, r.sent_chars,"
+                "SELECT r.account, r.turn_id, r.muse_msg_id, r.text, r.done,"
+                " r.sent_chars, r.sent_prefix,"
                 " t.chat_id, t.thread_id, t.meta, t.session_id"
                 " FROM turn_replies r JOIN turns t ON t.turn_id = r.turn_id"
                 f" WHERE r.text <> '' AND t.status IN ({marks})"
-                " AND r.sent_chars < length(r.text)"
                 " AND NOT EXISTS (SELECT 1 FROM delivered_messages d"
                 "  WHERE d.account = r.account AND d.muse_msg_id = r.muse_msg_id)"
                 " ORDER BY r.updated_at ASC LIMIT ?",
                 (*("finished", "empty", "abandoned"), limit),
             ).fetchall()
-        return [dict(row) for row in rows]
+        # Keep only rows with a genuine unsent suffix, judged in the raw-text
+        # coordinate system: a stale prefix that no longer matches resets to ''.
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            d = dict(row)
+            full = d.get("text") or ""
+            prefix = d.get("sent_prefix") or ""
+            if prefix and not full.startswith(prefix):
+                prefix = ""
+            if full[len(prefix):].strip():
+                d["sent_prefix"] = prefix
+                out.append(d)
+            elif d.get("done"):
+                d["sent_prefix"] = prefix
+                d["_empty_done"] = True
+                out.append(d)
+        return out
 
     def open_turns(self, account: str | None = None) -> list[dict[str, Any]]:
         marks = ",".join("?" for _ in OPEN_STATUSES)

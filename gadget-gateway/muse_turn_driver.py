@@ -170,9 +170,11 @@ class TurnDriver:
             muse_user_msg_ids=",".join(sorted(ids)),
         )
         self.store.event(self.turn_id, "acked", {"ids": sorted(ids)})
-        body = ack.get("response") or ack.get("result") or ack
+        # Pass the full ack: acknowledge() selects the id-bearing wrapper itself
+        # (same rule as ack_ids). Pre-picking a truthy but id-less ``response``
+        # would wrongly判 ack_invalid and detach an already-submitted turn.
         try:
-            emitted = self.view.acknowledge(body)
+            emitted = self.view.acknowledge(ack)
         except ValueError as exc:
             self.store.update(self.turn_id, status="failed")
             self.store.event(self.turn_id, "ack_invalid", {"error": str(exc)})
@@ -237,9 +239,10 @@ class TurnDriver:
             if self.store.was_delivered(self.account, mid):
                 self._delivered.add(mid)
             else:
-                sent = int(saved.get("sent_chars") or 0)
-                if sent > 0:
-                    self._partial_sent[mid] = (saved.get("text") or "")[:sent]
+                prefix = saved.get("sent_prefix") or ""
+                full = saved.get("text") or ""
+                if prefix and full.startswith(prefix):
+                    self._partial_sent[mid] = prefix
         if row.get("task_id"):
             self.view.task_id = row["task_id"]
         # A resumed view has no activity clock. Without this reset the quiet
@@ -251,21 +254,23 @@ class TurnDriver:
 
         sub = self.hub.get(self.session_id)
         self._sub = sub
-        # Capture the baseline BEFORE hold/attach: any event buffered from here
-        # on belongs to this turn and must survive the floor.
-        baseline = (getattr(sub, "last_seq", 0), getattr(sub, "last_row_seq", 0))
+        # Arm the floor from the post-reconnect seq (baseline=None), NOT a
+        # pre-hold capture: a fresh subscription starts at last_seq=0, and a
+        # (0,0) floor is fail-open, letting the reconnect snapshot's stale
+        # unbound status/reply be claimed as this turn. Capturing after ready
+        # filters that snapshot; bound replies survive via the floor exemption.
         sub.hold(self.turn_id)
         sub.attach(self.turn_id, self.view)
         if sub.connected:
-            await self._arm_floor(sub, "resume", baseline)
+            await self._arm_floor(sub, "resume", None)
             self.view.last_activity = time.monotonic()
             sub.release(self.turn_id)
             return
         self.store.event(self.turn_id, "resume_waiting", {})
         self._resume_pending = True
-        asyncio.create_task(self._release_when_ready(sub, baseline))
+        asyncio.create_task(self._release_when_ready(sub, None))
 
-    async def _release_when_ready(self, sub, baseline: tuple[int, int]) -> None:
+    async def _release_when_ready(self, sub, baseline: tuple[int, int] | None) -> None:
         """Wait (bounded) for a slow reconnect, then arm the baseline and go."""
         deadline = time.monotonic() + self.resume_ready_max_sec
         try:
@@ -515,7 +520,7 @@ class TurnDriver:
                                 self.account, message_id, exc)
                     continue
                 self._partial_sent[message_id] = text
-                self.store.note_partial_sent(self.account, message_id, len(text))
+                self.store.note_partial_sent(self.account, message_id, text)
                 self._first_published = True
                 self.store.update(self.turn_id, reply_text=self.view.joined_text()[:60000])
                 self.store.event(
