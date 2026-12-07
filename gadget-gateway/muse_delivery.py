@@ -507,13 +507,13 @@ class TaskStore:
         self._db.row_factory = sqlite3.Row
         with self._lock:
             self._db.executescript(SCHEMA)
-            self._db.execute("BEGIN IMMEDIATE")  # serialize column inspection/ALTERs across upgraders
-            self._migrate()
-            try:
-                os.chmod(self.path, 0o600)
-            except OSError:
-                pass
-            self._db.commit()
+            with self._db:
+                self._db.execute("BEGIN IMMEDIATE")  # serialize column inspection/ALTERs across upgraders
+                self._migrate()
+                try:
+                    os.chmod(self.path, 0o600)
+                except OSError:
+                    pass
 
     def _migrate(self) -> None:
         """Add columns introduced after a ledger was first created."""
@@ -594,17 +594,16 @@ class TaskStore:
             return
         fields["updated_at"] = time.time()
         cols = ", ".join(f"{key} = ?" for key in fields)
-        with self._lock:
+        with self._lock, self._db:
             self._db.execute(
                 f"UPDATE turns SET {cols} WHERE turn_id = ?", (*fields.values(), turn_id)
             )
-            self._db.commit()
 
     def event(self, turn_id: str, kind: str, detail: Any = "") -> None:
         if not isinstance(detail, str):
             detail = json.dumps(detail, ensure_ascii=False, default=str)[:2000]
         now = time.time()
-        with self._lock:
+        with self._lock, self._db:
             self._db.execute(
                 "INSERT INTO turn_events (turn_id, ts, kind, detail) VALUES (?,?,?,?)",
                 (turn_id, now, kind, detail[:2000]),
@@ -613,7 +612,6 @@ class TaskStore:
                 "UPDATE turns SET last_event_at = ?, updated_at = ? WHERE turn_id = ?",
                 (now, now, turn_id),
             )
-            self._db.commit()
 
     def was_delivered(self, account: str, muse_msg_id: str) -> bool:
         with self._lock:
@@ -627,44 +625,39 @@ class TaskStore:
         """Record a message as delivered, after the send actually returned."""
         with self._lock:
             try:
-                self._db.execute(
-                    "INSERT INTO delivered_messages (account, muse_msg_id, turn_id, ts)"
-                    " VALUES (?,?,?,?)",
-                    (account, muse_msg_id, turn_id, time.time()),
-                )
-                self._db.commit()
+                with self._db:
+                    self._db.execute(
+                        "INSERT INTO delivered_messages (account, muse_msg_id, turn_id, ts)"
+                        " VALUES (?,?,?,?)",
+                        (account, muse_msg_id, turn_id, time.time()),
+                    )
                 return True
             except sqlite3.IntegrityError:
-                # A duplicate insert leaves the connection inside an implicit
-                # transaction. Roll it back before any later BEGIN IMMEDIATE
-                # (callback advance / claimed create_turn) on this connection.
-                self._db.rollback()
+                # The connection context rolls back duplicate-key and any other
+                # failed write before a later BEGIN IMMEDIATE on this connection.
                 return False
 
     def forget_delivery(self, account: str, muse_msg_id: str) -> None:
-        with self._lock:
+        with self._lock, self._db:
             self._db.execute(
                 "DELETE FROM delivered_messages WHERE account = ? AND muse_msg_id = ?",
                 (account, muse_msg_id),
             )
-            self._db.commit()
 
     def gap_open(self, account: str, session_id: str | None, reason: str) -> int:
-        with self._lock:
+        with self._lock, self._db:
             cur = self._db.execute(
                 "INSERT INTO subscription_gaps (account, session_id, started_at, reason)"
                 " VALUES (?,?,?,?)",
                 (account, session_id, time.time(), reason[:400]),
             )
-            self._db.commit()
             return int(cur.lastrowid)
 
     def gap_close(self, gap_id: int) -> None:
-        with self._lock:
+        with self._lock, self._db:
             self._db.execute(
                 "UPDATE subscription_gaps SET ended_at = ? WHERE id = ?", (time.time(), gap_id)
             )
-            self._db.commit()
 
     def close(self) -> None:
         with self._lock:
@@ -722,13 +715,12 @@ class TaskStore:
         return row is not None
 
     def note_processed(self, account: str, upd_id: int) -> None:
-        with self._lock:
+        with self._lock, self._db:
             self._db.execute(
                 "INSERT OR IGNORE INTO processed_updates (account, upd_id, ts)"
                 " VALUES (?,?,?)",
                 (account, upd_id, time.time()),
             )
-            self._db.commit()
 
     def note_callback(
         self, account: str, callback_query_id: str, approval_id: str, verdict: str,
@@ -942,7 +934,7 @@ class TaskStore:
         """Persist one assistant message the moment it changes, so a crash
         between receipt and delivery cannot lose the body. ``sent_chars`` (how
         much of the body already reached Telegram) is preserved across updates."""
-        with self._lock:
+        with self._lock, self._db:
             self._db.execute(
                 "INSERT INTO turn_replies (account, turn_id, muse_msg_id, text, done, updated_at)"
                 " VALUES (?,?,?,?,?,?)"
@@ -959,19 +951,17 @@ class TaskStore:
                 (account, turn_id, reply.message_id, reply.text,
                  1 if reply.done else 0, time.time()),
             )
-            self._db.commit()
 
     def note_partial_sent(self, account: str, muse_msg_id: str, prefix: str) -> None:
         """Record the exact text already published for a body. Storing the prefix
         (not a char count) keeps the coordinate system consistent with the raw
         body: the suffix is only sliced when the body still starts with it."""
-        with self._lock:
+        with self._lock, self._db:
             self._db.execute(
                 "UPDATE turn_replies SET sent_prefix = ?, sent_chars = ?"
                 " WHERE account = ? AND muse_msg_id = ?",
                 (prefix, len(prefix), account, muse_msg_id),
             )
-            self._db.commit()
 
     def load_replies(self, turn_id: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -1253,7 +1243,7 @@ class ChatSubscription:
                 # The turn is still arming its seq baseline; replay after that
                 # so the opening state snapshot cannot be mistaken for news.
                 held = self._held[turn_id]
-                size = len(json.dumps(event, ensure_ascii=False).encode("utf-8"))
+                size = len(json.dumps(event, ensure_ascii=True).encode("ascii"))
                 if (len(held) >= MAX_HELD_EVENTS_PER_TURN or
                         self._held_bytes.get(turn_id, 0) + size > MAX_HELD_BYTES_PER_TURN):
                     # Never silently drop a bound reply: mark overflow, discard
@@ -1304,9 +1294,10 @@ class ChatSubscription:
 
     def hold(self, turn_id: str) -> None:
         """Buffer events for a turn until its seq baseline is armed."""
-        self._held.setdefault(turn_id, [])
-        self._held_bytes[turn_id] = 0
-        self.held_overflow.discard(turn_id)
+        if turn_id not in self._held:
+            self._held[turn_id] = []
+            self._held_bytes[turn_id] = 0
+            self.held_overflow.discard(turn_id)
 
     def release(self, turn_id: str) -> None:
         events = self._held.pop(turn_id, [])

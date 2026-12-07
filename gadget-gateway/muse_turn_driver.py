@@ -305,8 +305,8 @@ class TurnDriver:
         if sub.connected:
             armed = await self._arm_and_release(sub, "resume")
             if armed is None:
-                self.deadline_override = time.monotonic() + 900.0
-                self._override_armed_at = time.monotonic()
+                # A resumed turn keeps the whole-turn deadline. A brief arm
+                # disconnect must not shorten it to the submit waiter's 900 s.
                 self._start_ready_waiter(sub, "resume")
             return
         self._arm_event("resume_waiting", {})
@@ -371,7 +371,11 @@ class TurnDriver:
         """Wait for a usable connection, treating an arm-window drop as retryable."""
         while time.monotonic() < deadline:
             try:
+                if self.turn_id in getattr(sub, "held_overflow", set()):
+                    raise MemoryError("held event buffer overflow")
                 if not await sub.wait_ready(min(30.0, max(0.01, deadline - time.monotonic()))):
+                    if self.turn_id in getattr(sub, "held_overflow", set()):
+                        raise MemoryError("held event buffer overflow")
                     continue
                 armed = await self._arm_and_release(sub, phase, before_send=before_send)
                 if armed is not None:
@@ -404,6 +408,10 @@ class TurnDriver:
         try:
             while self._resume_pending:
                 now = time.monotonic()
+                if self.turn_id in getattr(sub, "held_overflow", set()):
+                    self._fail_tracking(sub, phase, MemoryError("held event buffer overflow"),
+                                        before_send=before_send)
+                    return
                 if now >= deadline:
                     self._fail_tracking(sub, "deadline", TimeoutError("turn expired before ready"),
                                         before_send=before_send)
@@ -417,6 +425,10 @@ class TurnDriver:
                     armed = await self._arm_and_release(sub, phase, before_send=before_send)
                     if armed is not None:
                         return
+                elif self.turn_id in getattr(sub, "held_overflow", set()):
+                    self._fail_tracking(sub, phase, MemoryError("held event buffer overflow"),
+                                        before_send=before_send)
+                    return
         except Exception as exc:
             self._fail_tracking(sub, phase, exc, before_send=before_send)
 

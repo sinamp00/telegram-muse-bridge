@@ -147,8 +147,22 @@ async def main() -> int:
             await asyncio.sleep(0.2)
         assert "turn-bytes" in sub_overflow.held_overflow
         sub_overflow.detach("turn-bytes")
+        view_surrogate = TurnView(None)
+        view_surrogate.acknowledge({"message_id": "u-surrogate"})
+        sub_overflow.attach("turn-surrogate", view_surrogate)
+        sub_overflow.hold("turn-surrogate")
+        await muse.push(ev("delta.message_done", {
+            "message_id": "held-surrogate", "display_text": "bad\ud800text",
+            "reply_to_message_id": "u-surrogate",
+        }))
+        await asyncio.sleep(0.2)
+        assert sub_overflow.connected
+        assert "turn-surrogate" not in sub_overflow.held_overflow
+        sub_overflow.release("turn-surrogate")
+        assert view_surrogate.replies["held-surrogate"].text == "badtext"
+        sub_overflow.detach("turn-surrogate")
         await hub_overflow.shutdown()
-        print("  held buffer count/byte caps mark overflow ......... OK")
+        print("  held caps and surrogate handling stay alive ....... OK")
 
         # 3. drop -> gap opened -> reconnect -> gap closed, stream alive again
         await muse.drop_subscribers()

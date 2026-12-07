@@ -192,6 +192,48 @@ class ApprovalSweepTest(unittest.IsolatedAsyncioTestCase):
         self.g.store.advance_callback("bot", "tap", finished_claim=claim["claim"])
         self.assertEqual(self.row()["claim"], None)
 
+    async def test_write_execute_and_commit_failures_rollback_before_claim_write(self):
+        self.seed("execute")
+        execute_claim = self.g.store.advance_callback("bot", "execute")
+        execute_existing = self.g.store.create_turn(
+            account="bot", chat_id=7, session_id=None, session_key="7",
+            thread_id=9, user_tg_msg_id=100,
+        )
+        self.g.store._db.execute(
+            "CREATE TRIGGER fail_turn_update BEFORE UPDATE ON turns "
+            "BEGIN SELECT RAISE(ABORT, 'injected execute failure'); END"
+        )
+        self.g.store._db.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.g.store.update(execute_existing, status="running")
+        self.g.store._db.execute("DROP TRIGGER fail_turn_update")
+        self.g.store._db.commit()
+        execute_turn = self.g.store.create_turn(
+            account="bot", chat_id=7, session_id=None, session_key="7",
+            thread_id=9, user_tg_msg_id=execute_claim["dedup_id"],
+            callback_claim=("execute", execute_claim["claim"]),
+        )
+        self.assertEqual(self.g.store.get(execute_turn)["user_tg_msg_id"], execute_claim["dedup_id"])
+
+        self.seed("commit")
+        commit_claim = self.g.store.advance_callback("bot", "commit")
+        def deny_commit(action, arg1, arg2, dbname, source):
+            if action == sqlite3.SQLITE_TRANSACTION and arg1 == "COMMIT":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+        self.g.store._db.set_authorizer(deny_commit)
+        try:
+            with self.assertRaises(sqlite3.DatabaseError):
+                self.g.store.note_delivered("bot", "commit-fail", "turn-commit")
+        finally:
+            self.g.store._db.set_authorizer(None)
+        commit_turn = self.g.store.create_turn(
+            account="bot", chat_id=7, session_id=None, session_key="7",
+            thread_id=9, user_tg_msg_id=commit_claim["dedup_id"],
+            callback_claim=("commit", commit_claim["claim"]),
+        )
+        self.assertEqual(self.g.store.get(commit_turn)["user_tg_msg_id"], commit_claim["dedup_id"])
+
     async def test_overlapping_sweeps_and_foreground_tap_have_one_dispatch(self):
         self.seed()
         gate = asyncio.Event()
