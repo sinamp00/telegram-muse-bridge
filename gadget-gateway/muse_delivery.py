@@ -80,6 +80,13 @@ DEFAULT_TURN_MAX_SEC = 6 * 3600       # absolute ceiling per turn
 DEFAULT_RECONNECT_MAX_SEC = 60.0
 MAX_REPLY_BYTES = 64 * 1024           # same cap the SDK enforces
 MAX_REPLIES_PER_TURN = 32
+# The subscription stream must tolerate the same line size as the send side;
+# asyncio's default 64 KiB readline limit would drop a large NDJSON event and
+# tear down the subscription (recorded as an unrecoverable gap).
+MAX_SOCKET_LINE = 4 * 1024 * 1024
+# message.user / message.assistant rows are numbered in the chat's own sequence,
+# separate from live status/delta events (mirrors musegadget _ReplyReader).
+ROW_EVENTS = ("message.user", "message.assistant")
 
 _CONTROL_CHARACTERS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
 
@@ -146,12 +153,25 @@ class TurnView:
         # late reply from the previous turn must never be claimed by this one.
         self.seq_start: int = 0
         self.seq_start_until: float = 0.0
+        # Message rows live in a separate sequence space; keep their own floors
+        # so a live-event baseline never drops a completed row (and vice versa).
+        self.row_floor: int = 0
+        self.row_start: int = 0
 
     # -- acknowledgement ----------------------------------------------------
     def acknowledge(self, response: dict) -> list[tuple]:
-        """Bind the turn to the user message in the acknowledgement."""
-        result = response.get("result", response)
-        if not isinstance(result, dict):
+        """Bind the turn to the user message in the acknowledgement.
+
+        Accepts the flat, ``result``-wrapped and ``response``-wrapped shapes with
+        the same parser the ledger uses (``ack_ids``), so the view and the DB can
+        never disagree about which message ids belong to this turn.
+        """
+        result = None
+        for candidate in (response.get("response"), response.get("result"), response):
+            if isinstance(candidate, dict):
+                result = candidate
+                break
+        if result is None:
             raise ValueError("Muse returned an invalid chat acknowledgement")
         user_ids = {
             result[key]
@@ -175,11 +195,15 @@ class TurnView:
     def feed(self, event: dict) -> list[tuple]:
         if event.get("type") != "event":
             return []
+        name = event.get("event")
         seq = event.get("seq")
+        is_row = name in ROW_EVENTS
+        floor = self.row_floor if is_row else self.seq_floor
+        start = self.row_start if is_row else self.seq_start
         if (
-            self.seq_floor
+            floor
             and isinstance(seq, int)
-            and seq <= self.seq_floor
+            and seq <= floor
             and time.monotonic() < self.floor_until
         ):
             return []
@@ -190,9 +214,9 @@ class TurnView:
         # earlier one. Without this, a late delta from turn N is attributed to
         # turn N+1 whenever the older turn is still in its tail window.
         if (
-            self.seq_start
+            start
             and isinstance(seq, int)
-            and seq <= self.seq_start
+            and seq <= start
             and not (payload.get("reply_to_message_id") or payload.get("parent_message_id"))
             and time.monotonic() < self.seq_start_until
         ):
@@ -205,7 +229,6 @@ class TurnView:
                 raise ValueError("too many chat events before Muse acknowledged the turn")
             self.pending.append(event)
             return []
-        name = event.get("event")
         if name in STATUS_EVENTS:
             return self._status(name, payload)
         if name in MESSAGE_EVENTS:
@@ -224,11 +247,29 @@ class TurnView:
         task_id = payload.get("task_id")
         if not isinstance(task_id, str):
             task_id = None
+        # A status with no parent belongs to the session at large. Only the
+        # newest (owner) view may consume it; otherwise a closing tail view and
+        # the next turn would both flip busy/task_finished on the same event.
+        if not parent and not self.only_turn_on_session:
+            return []
         if parent and not self._linked(parent):
             return []
+        bound_to_us = bool(parent and parent in self.user_ids)
         out: list[tuple] = []
         terminal = isinstance(status, str) and status in TERMINAL_TASK_STATUSES
         if name == "task.status":
+            # Ignore task traffic for a task that is demonstrably not ours: once
+            # we know our task id, a stale snapshot or a neighbouring turn must
+            # neither pin us nor terminate us. Before any task is known, the
+            # first terminal/running we see (above the seq floor) is ours.
+            if (
+                task_id is not None
+                and self.task_id is not None
+                and task_id != self.task_id
+                and task_id not in self.running_tasks
+                and not bound_to_us
+            ):
+                return []
             if terminal:
                 self.task_result = status
                 self.task_id = task_id or self.task_id
@@ -343,6 +384,7 @@ CREATE TABLE IF NOT EXISTS turns (
     muse_user_msg_ids TEXT NOT NULL DEFAULT '',
     submit_state      TEXT NOT NULL DEFAULT 'pending',
     status            TEXT NOT NULL DEFAULT 'submitting',
+    task_id           TEXT,
     task_result       TEXT,
     activity_text     TEXT,
     reply_text        TEXT NOT NULL DEFAULT '',
@@ -377,6 +419,30 @@ CREATE TABLE IF NOT EXISTS subscription_gaps (
     ended_at   REAL,
     reason     TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS turn_replies (
+    account     TEXT NOT NULL,
+    turn_id     TEXT NOT NULL,
+    muse_msg_id TEXT NOT NULL,
+    text        TEXT NOT NULL DEFAULT '',
+    done        INTEGER NOT NULL DEFAULT 0,
+    updated_at  REAL NOT NULL,
+    PRIMARY KEY (account, muse_msg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_turn_replies_turn ON turn_replies(turn_id);
+CREATE TABLE IF NOT EXISTS processed_updates (
+    account TEXT NOT NULL,
+    upd_id  INTEGER NOT NULL,
+    ts      REAL NOT NULL,
+    PRIMARY KEY (account, upd_id)
+);
+CREATE TABLE IF NOT EXISTS callbacks (
+    account           TEXT NOT NULL,
+    callback_query_id TEXT NOT NULL,
+    approval_id       TEXT NOT NULL DEFAULT '',
+    verdict           TEXT NOT NULL DEFAULT '',
+    ts                REAL NOT NULL,
+    PRIMARY KEY (account, callback_query_id)
+);
 """
 
 OPEN_STATUSES = ("submitting", "submitted", "resumed", "unknown", "running")
@@ -394,11 +460,22 @@ class TaskStore:
         self._db.row_factory = sqlite3.Row
         with self._lock:
             self._db.executescript(SCHEMA)
+            self._migrate()
             try:
                 os.chmod(self.path, 0o600)
             except OSError:
                 pass
             self._db.commit()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after a ledger was first created."""
+        cols = {row[1] for row in self._db.execute("PRAGMA table_info(turns)")}
+        if "task_id" not in cols:
+            self._db.execute("ALTER TABLE turns ADD COLUMN task_id TEXT")
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_turns_dedup"
+            " ON turns(account, chat_id, user_tg_msg_id)"
+        )
 
     # -- writes -------------------------------------------------------------
     def create_turn(
@@ -512,7 +589,7 @@ class TaskStore:
         return dict(row) if row else None
 
     def turn_by_user_msg(
-        self, account: str, user_tg_msg_id: int, since_sec: float = 3600
+        self, account: str, chat_id: int, user_tg_msg_id: int
     ) -> dict[str, Any] | None:
         """Find a turn already created for this exact Telegram message.
 
@@ -520,15 +597,102 @@ class TaskStore:
         happens when the gateway dies between create_turn() and the offset
         watermark write. Without this lookup the same user message would be
         submitted to Muse twice and the user would get two answers.
+
+        The key is (account, chat_id, message_id): message ids are only unique
+        within a chat, and there is no time window — a redelivery after a long
+        outage must still be recognised.
         """
-        cutoff = time.time() - since_sec
         with self._lock:
             row = self._db.execute(
-                "SELECT * FROM turns WHERE account = ? AND user_tg_msg_id = ?"
-                " AND created_at >= ? ORDER BY created_at DESC LIMIT 1",
-                (account, user_tg_msg_id, cutoff),
+                "SELECT * FROM turns WHERE account = ? AND chat_id = ?"
+                " AND user_tg_msg_id = ? ORDER BY created_at DESC LIMIT 1",
+                (account, chat_id, user_tg_msg_id),
             ).fetchone()
         return dict(row) if row else None
+
+    # -- durable inbound dedup ----------------------------------------------
+    def was_processed(self, account: str, upd_id: int) -> bool:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT 1 FROM processed_updates WHERE account = ? AND upd_id = ?",
+                (account, upd_id),
+            ).fetchone()
+        return row is not None
+
+    def note_processed(self, account: str, upd_id: int) -> None:
+        with self._lock:
+            self._db.execute(
+                "INSERT OR IGNORE INTO processed_updates (account, upd_id, ts)"
+                " VALUES (?,?,?)",
+                (account, upd_id, time.time()),
+            )
+            self._db.commit()
+
+    def note_callback(
+        self, account: str, callback_query_id: str, approval_id: str, verdict: str
+    ) -> bool:
+        """Record an approval verdict *before* any side effect. False = already seen."""
+        with self._lock:
+            try:
+                self._db.execute(
+                    "INSERT INTO callbacks (account, callback_query_id, approval_id,"
+                    " verdict, ts) VALUES (?,?,?,?,?)",
+                    (account, callback_query_id, approval_id, verdict, time.time()),
+                )
+                self._db.commit()
+                return True
+            except sqlite3.IntegrityError:
+                return False
+
+    # -- per-reply persistence ----------------------------------------------
+    def save_reply(self, account: str, turn_id: str, reply: "Reply") -> None:
+        """Persist one assistant message the moment it changes, so a crash
+        between receipt and delivery cannot lose the body."""
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO turn_replies (account, turn_id, muse_msg_id, text, done, updated_at)"
+                " VALUES (?,?,?,?,?,?)"
+                " ON CONFLICT(account, muse_msg_id) DO UPDATE SET"
+                " text=excluded.text, done=excluded.done, updated_at=excluded.updated_at",
+                (account, turn_id, reply.message_id, reply.text,
+                 1 if reply.done else 0, time.time()),
+            )
+            self._db.commit()
+
+    def load_replies(self, turn_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM turn_replies WHERE turn_id = ? ORDER BY updated_at",
+                (turn_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def has_replies(self, turn_id: str) -> bool:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT 1 FROM turn_replies WHERE turn_id = ? LIMIT 1", (turn_id,)
+            ).fetchone()
+        return row is not None
+
+    def undelivered_replies(self, limit: int = 200) -> list[dict[str, Any]]:
+        """Per-message sweep: completed bodies with no delivery record, oldest first.
+
+        Message granularity matters: a turn whose first reply landed but whose
+        second failed must still redeliver the second one.
+        """
+        marks = ",".join("?" for _ in ("finished", "empty", "abandoned"))
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT r.account, r.turn_id, r.muse_msg_id, r.text,"
+                " t.chat_id, t.thread_id, t.meta, t.session_id"
+                " FROM turn_replies r JOIN turns t ON t.turn_id = r.turn_id"
+                f" WHERE r.done = 1 AND r.text <> '' AND t.status IN ({marks})"
+                " AND NOT EXISTS (SELECT 1 FROM delivered_messages d"
+                "  WHERE d.account = r.account AND d.muse_msg_id = r.muse_msg_id)"
+                " ORDER BY r.updated_at ASC LIMIT ?",
+                (*("finished", "empty", "abandoned"), limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def open_turns(self, account: str | None = None) -> list[dict[str, Any]]:
         marks = ",".join("?" for _ in OPEN_STATUSES)
@@ -618,6 +782,7 @@ class ChatSubscription:
         self._gap_id: int | None = None
         self._backoff = 2.0
         self.last_seq = 0
+        self.last_row_seq = 0
         self._held: dict[str, list[dict]] = {}
 
     # -- lifecycle ----------------------------------------------------------
@@ -684,7 +849,9 @@ class ChatSubscription:
         path = self.socket_path
         if os.path.isdir(path):
             path = os.path.join(path, "musegadget.sock")
-        reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(path), timeout=10.0)
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_unix_connection(path, limit=MAX_SOCKET_LINE), timeout=10.0
+        )
         try:
             request: dict[str, Any] = {"op": "subscribe_chat"}
             if self.session_id:
@@ -723,8 +890,12 @@ class ChatSubscription:
                     event = record.get("event")
                     if isinstance(event, dict):
                         seq = event.get("seq")
-                        if isinstance(seq, int) and seq > self.last_seq:
-                            self.last_seq = seq
+                        if isinstance(seq, int):
+                            if event.get("event") in ROW_EVENTS:
+                                if seq > self.last_row_seq:
+                                    self.last_row_seq = seq
+                            elif seq > self.last_seq:
+                                self.last_seq = seq
                         self._dispatch(event)
                 elif kind == "error":
                     raise ConnectionError(str(record.get("error") or "subscription error"))
@@ -754,8 +925,20 @@ class ChatSubscription:
             return
         for item in emitted:
             kind, rest = item[0], item[1:]
-            if len(rest) == 1 and hasattr(rest[0], "as_dict"):
+            if kind == "reply" and rest and hasattr(rest[0], "as_dict"):
+                # Persist the body the moment it changes: a crash before
+                # delivery must not lose text that was already received.
+                try:
+                    self.store.save_reply(self.account, turn_id, rest[0])
+                except Exception:
+                    log.warning("[%s] could not persist reply for %s",
+                                self.account, turn_id, exc_info=True)
                 rest = (rest[0].as_dict(),)
+            elif kind == "task" and len(rest) >= 2 and isinstance(rest[1], str):
+                try:
+                    self.store.update(turn_id, task_id=rest[1])
+                except Exception:
+                    pass
             self.store.event(turn_id, kind, rest)
         view.changed.set()
 

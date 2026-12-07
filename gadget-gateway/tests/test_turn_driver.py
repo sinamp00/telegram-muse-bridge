@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import muse_turn_driver as drv
 from muse_delivery import SubscriptionHub, TaskStore, TurnView
@@ -464,6 +464,71 @@ async def case_undelivered_query() -> None:
     print("  undelivered text is discoverable at startup ...... OK")
 
 
+async def case_parentless_status_owner_only() -> None:
+    """P0-7: a parentless status must not flip both a tail view and the new turn."""
+    store, _ = make_store()
+    sub = FakeSub(store)
+    old = TurnView(None)
+    old.acknowledge({"message_id": "u-old"})
+    new = TurnView(None)
+    new.acknowledge({"message_id": "u-new"})
+    sub.attach("old", old)
+    sub.attach("new", new)  # newest becomes the unbound owner
+    assert old.only_turn_on_session is False and new.only_turn_on_session is True
+
+    sub.feed(ev("task.status", {"status": "completed", "task_id": "t-x"}))
+    assert new.task_finished is True, "owner must consume the parentless terminal"
+    assert old.task_finished is False, "tail view must not be terminated by it"
+    store.close()
+    print("  parentless status goes only to the owner .......... OK")
+
+
+async def case_resume_floor_keeps_held_bound() -> None:
+    """P0-8: a bound reply held while arming the baseline must survive the floor."""
+    store, _ = make_store()
+    hub, notifier = FakeHub(store), FakeNotifier()
+    view = TurnView(None)
+    turn_id = new_turn(store)
+    store.update(turn_id, status="submitted", muse_user_msg_ids="u-1", submit_state="acked")
+    driver = build(store, hub, view, notifier, turn_id)
+    hub.sub.connected = False
+    hub.sub.last_seq = 100
+
+    await driver.resume()           # captures baseline (100, 0) before hold
+    # A live bound reply arrives while the subscription is still down: held.
+    hub.sub.feed(ev("delta.message_done",
+                    {"message_id": "m-1", "display_text": "恢复期间到达的正文",
+                     "reply_to_message_id": "u-1"}, seq=101))
+    assert not view.replies, "held events must not reach the view yet"
+
+    hub.sub.connected = True
+    await asyncio.sleep(0.8)        # wait_ready -> arm floor from baseline -> release
+    assert view.replies.get("m-1") is not None, "floor dropped a held bound reply"
+    assert view.replies["m-1"].text == "恢复期间到达的正文"
+    store.close()
+    print("  resume floor never drops a held bound reply ....... OK")
+
+
+async def case_disconnected_hard_gate() -> None:
+    """P0-5: a turn cannot settle while its subscription is down, however quiet."""
+    store, _ = make_store()
+    hub, notifier = FakeHub(store), FakeNotifier()
+    view = TurnView(None)
+    turn_id = new_turn(store)
+    driver = build(store, hub, view, notifier, turn_id, linger=0.2, quiet=0.2)
+    driver._sub = hub.sub
+    view.acknowledge({"message_id": "u-1"})
+    view.task_finished = True
+    view.busy = False
+    view.last_activity = time.monotonic() - 120.0  # long quiet
+    hub.sub.connected = False
+    assert driver._is_settled(time.monotonic()) is False, "settled while disconnected"
+    hub.sub.connected = True
+    assert driver._is_settled(time.monotonic()) is True, "should settle once connected+quiet"
+    store.close()
+    print("  disconnect is a hard gate against settling ........ OK")
+
+
 async def main() -> int:
     print("turn driver checks")
     await case_quick_answer()
@@ -479,6 +544,9 @@ async def main() -> int:
     await case_restart_no_double_send()
     await case_ack_unknown()
     await case_stale_but_running()
+    await case_parentless_status_owner_only()
+    await case_resume_floor_keeps_held_bound()
+    await case_disconnected_hard_gate()
     print("all checks passed")
     return 0
 

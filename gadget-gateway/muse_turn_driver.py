@@ -101,6 +101,8 @@ class TurnDriver:
         self._stale_warned = False
         self._linger_until: float | None = None
         self.deadline_override: float | None = None
+        self._override_armed_at = 0.0
+        self._partial_sent: dict[str, str] = {}
         # A status line already exists when the wake notice was posted; a quick
         # answer should not spawn an extra one. ``_status_synced`` starts empty
         # so that pre-existing line still gets recorded in ``meta`` once.
@@ -150,11 +152,13 @@ class TurnDriver:
             self.store.update(self.turn_id, status="unknown", submit_state="unknown")
             self.store.event(self.turn_id, "ack_unknown", {"error": str(exc)})
             log.warning("[%s] send ack unknown for turn %s: %s", self.account, self.turn_id, exc)
+            sub.detach(self.turn_id)
             return False, f"提交结果未知：{exc}"
 
         if not ack.get("ok"):
             self.store.update(self.turn_id, status="failed", submit_state="rejected")
             self.store.event(self.turn_id, "rejected", ack)
+            sub.detach(self.turn_id)
             return False, str(ack.get("error") or ack)
 
         ids = ack_ids(ack)
@@ -171,6 +175,7 @@ class TurnDriver:
         except ValueError as exc:
             self.store.update(self.turn_id, status="failed")
             self.store.event(self.turn_id, "ack_invalid", {"error": str(exc)})
+            sub.detach(self.turn_id)
             return False, f"Muse 确认消息无效：{exc}"
         for item in emitted:
             self._record(item)
@@ -180,22 +185,31 @@ class TurnDriver:
             # bounded window instead of the full task ceiling.
             self.store.event(self.turn_id, "subscribe_lost", {})
             self.deadline_override = time.monotonic() + 900.0
+            self._override_armed_at = time.monotonic()
         return True, ""
 
     # -- resume after restart ----------------------------------------------
-    async def _arm_floor(self, sub, what: str) -> None:
-        """Treat the subscription's opening state snapshot as earlier turns.
+    async def _arm_floor(self, sub, what: str, baseline: tuple[int, int] | None = None) -> None:
+        """Treat everything at or below the baseline as belonging to earlier turns.
 
-        Without this, a resume can read a stale ``task.status=completed`` from
-        the snapshot and conclude the turn is over before it produced anything.
+        The baseline is captured *before* the view is attached/held, so a live
+        event that arrives while we arm can never fall at or below the floor and
+        be discarded. ``baseline`` carries (live_seq, row_seq); message rows are
+        numbered separately from status/delta events.
         """
-        await asyncio.sleep(0.4)
-        self.view.seq_floor = getattr(sub, "last_seq", 0)
+        if baseline is None:
+            await asyncio.sleep(0.4)
+            baseline = (getattr(sub, "last_seq", 0), getattr(sub, "last_row_seq", 0))
+        live_seq, row_seq = baseline
+        self.view.seq_floor = live_seq
+        self.view.row_floor = row_seq
         self.view.floor_until = time.monotonic() + 120.0
-        self.view.seq_start = max(self.view.seq_start, self.view.seq_floor)
+        self.view.seq_start = max(self.view.seq_start, live_seq)
+        self.view.row_start = max(self.view.row_start, row_seq)
         self.view.seq_start_until = time.monotonic() + 1800.0
         self.store.event(
-            self.turn_id, "seq_floor", {"seq": self.view.seq_floor, "phase": what}
+            self.turn_id, "seq_floor",
+            {"seq": live_seq, "row_seq": row_seq, "phase": what},
         )
 
     async def resume(self) -> None:
@@ -209,6 +223,20 @@ class TurnDriver:
         ids = [x for x in (row.get("muse_user_msg_ids") or "").split(",") if x]
         self.view.user_ids = set(ids)
         self.view.acknowledged = True
+        # Rehydrate bodies already received before the crash, and remember which
+        # ones actually reached Telegram, so finalize/delivery neither lose nor
+        # duplicate them.
+        from muse_delivery import Reply
+        for saved in self.store.load_replies(self.turn_id):
+            mid = saved["muse_msg_id"]
+            self.view.replies[mid] = Reply(
+                mid, saved.get("text") or "", "", bool(saved.get("done")), True
+            )
+            self.view.seen_message_ids.add(mid)
+            if self.store.was_delivered(self.account, mid):
+                self._delivered.add(mid)
+        if row.get("task_id"):
+            self.view.task_id = row["task_id"]
         # A resumed view has no activity clock. Without this reset the quiet
         # window looks satisfied the instant we start, so the turn settles as
         # "finished, no text" before the subscription has had any chance to
@@ -218,24 +246,27 @@ class TurnDriver:
 
         sub = self.hub.get(self.session_id)
         self._sub = sub
+        # Capture the baseline BEFORE hold/attach: any event buffered from here
+        # on belongs to this turn and must survive the floor.
+        baseline = (getattr(sub, "last_seq", 0), getattr(sub, "last_row_seq", 0))
         sub.hold(self.turn_id)
         sub.attach(self.turn_id, self.view)
         if sub.connected:
-            await self._arm_floor(sub, "resume")
+            await self._arm_floor(sub, "resume", baseline)
             self.view.last_activity = time.monotonic()
             sub.release(self.turn_id)
             return
         self.store.event(self.turn_id, "resume_waiting", {})
         self._resume_pending = True
-        asyncio.create_task(self._release_when_ready(sub))
+        asyncio.create_task(self._release_when_ready(sub, baseline))
 
-    async def _release_when_ready(self, sub) -> None:
+    async def _release_when_ready(self, sub, baseline: tuple[int, int]) -> None:
         """Wait (bounded) for a slow reconnect, then arm the baseline and go."""
         deadline = time.monotonic() + self.resume_ready_max_sec
         try:
             while time.monotonic() < deadline:
                 if await sub.wait_ready(min(30.0, max(1.0, deadline - time.monotonic()))):
-                    await self._arm_floor(sub, "resume")
+                    await self._arm_floor(sub, "resume", baseline)
                     # Events only count from the reconnect: restart the quiet
                     # window so a reply still being produced is not mistaken
                     # for silence.
@@ -244,8 +275,10 @@ class TurnDriver:
                     return
             self.store.event(self.turn_id, "resume_ready_timeout",
                              {"waited": int(self.resume_ready_max_sec)})
-            # Give up waiting: fall back to the normal quiet-window rules so the
-            # turn cannot pin the chat lock for the full turn_max_sec.
+            # Do not declare the turn over while the subscription is still down:
+            # _is_settled() hard-gates on connectivity. Reset the activity clock
+            # so that, once it reconnects, settling requires connected + quiet.
+            self.view.last_activity = time.monotonic()
             self._resume_pending = False
         finally:
             sub.release(self.turn_id)
@@ -292,12 +325,24 @@ class TurnDriver:
                     self._linger_until = None
 
                 if (
-                    self.view.task_finished
+                    self._subscription_ok()
+                    and self.view.task_finished
                     and not self.view.busy
                     and not self.view.replies
                     and now - self.view.last_activity >= 30.0
                 ):
                     return await self._finalize("empty", started)
+
+                # A bounded fallback deadline only applies while the subscription
+                # is lost; once it is back and events flow, the normal ceiling
+                # governs so a long task is not abandoned mid-stream.
+                if (
+                    self.deadline_override is not None
+                    and self._subscription_ok()
+                    and self.view.last_activity > self._override_armed_at
+                ):
+                    self.deadline_override = None
+                    self.store.event(self.turn_id, "deadline_override_cleared", {})
 
                 silence = now - last_activity
                 if silence >= self.no_event_stale_sec and not self._stale_warned:
@@ -380,7 +425,25 @@ class TurnDriver:
     def _record(self, item: tuple) -> None:
         kind = item[0]
         detail = item[1:]
+        if kind == "reply" and detail and hasattr(detail[0], "as_dict"):
+            try:
+                self.store.save_reply(self.account, self.turn_id, detail[0])
+            except Exception:
+                log.warning("[%s] could not persist reply for %s",
+                            self.account, self.turn_id, exc_info=True)
+            detail = (detail[0].as_dict(),)
+        elif kind == "task" and len(detail) >= 2 and isinstance(detail[1], str):
+            try:
+                self.store.update(self.turn_id, task_id=detail[1])
+            except Exception:
+                pass
         self.store.event(self.turn_id, kind, detail)
+
+    def _subscription_ok(self) -> bool:
+        """True only when we are actually listening: no pending resume, socket up."""
+        if self._resume_pending:
+            return False
+        return self._sub is None or self._sub.connected
 
     def _is_settled(self, now: float) -> bool:
         """SDK settling for a task; SDK ``complete()`` for a plain answer.
@@ -389,16 +452,10 @@ class TurnDriver:
         original quiet-window rule still applies. Once a task id exists we wait
         for its terminal event, which is what makes hour-long runs work.
         """
-        # A turn cannot be declared over while its subscription is gone: the
-        # reply may still be arriving, and "quiet" here only means "we stopped
-        # listening". turn_max_sec remains the hard backstop.
-        if self._resume_pending:
-            return False
-        if (
-            self._sub is not None
-            and not self._sub.connected
-            and now - self.view.last_activity < 30.0
-        ):
+        # Hard gate: a turn can never be declared over while its subscription is
+        # gone. "Quiet" during an outage only means "we stopped listening", and
+        # the reply may still be arriving. turn_max_sec remains the backstop.
+        if not self._subscription_ok():
             return False
         if self.view.settled(now):
             # A terminal event alone is not proof the turn is over: hold the
@@ -419,26 +476,60 @@ class TurnDriver:
                 continue
             text = reply.text.strip()
             if not text:
+                if reply.done:
+                    self._delivered.add(message_id)
+                continue
+            if self.store.was_delivered(self.account, message_id):
                 self._delivered.add(message_id)
                 continue
-            if not self.store.was_delivered(self.account, message_id):
+            # A partial body sent at closing time is not "delivered": the full
+            # text may still arrive. Remember what we sent so the completed
+            # version only publishes the remainder instead of duplicating it.
+            partial = self._partial_sent.get(message_id)
+            if not reply.done:
+                out_text = text
+                if partial and text.startswith(partial):
+                    out_text = text[len(partial):].strip()
+                    if not out_text:
+                        continue
                 try:
-                    await self.notifier.publish(text, first=not self._first_published)
+                    await self.notifier.publish(out_text, first=not self._first_published)
                 except Exception as exc:
                     self.store.event(
                         self.turn_id, "deliver_failed", {"id": message_id, "error": str(exc)}
                     )
-                    log.warning("[%s] could not deliver %s: %s", self.account, message_id, exc)
+                    log.warning("[%s] could not deliver partial %s: %s",
+                                self.account, message_id, exc)
                     continue
-                # Recorded only after the send returned: a crash in between means
-                # one repeated message on resume, never a silently dropped one.
-                self.store.note_delivered(self.account, message_id, self.turn_id)
+                self._partial_sent[message_id] = text
                 self._first_published = True
+                self.store.update(self.turn_id, reply_text=self.view.joined_text()[:60000])
+                self.store.event(
+                    self.turn_id, "delivered_partial", {"id": message_id, "chars": len(out_text)}
+                )
+                continue
+            out_text = text
+            if partial and text.startswith(partial):
+                out_text = text[len(partial):].strip()
+            try:
+                if out_text:
+                    await self.notifier.publish(out_text, first=not self._first_published)
+            except Exception as exc:
+                self.store.event(
+                    self.turn_id, "deliver_failed", {"id": message_id, "error": str(exc)}
+                )
+                log.warning("[%s] could not deliver %s: %s", self.account, message_id, exc)
+                continue
+            # Recorded only after the send returned: a crash in between means
+            # one repeated message on resume, never a silently dropped one.
+            self.store.note_delivered(self.account, message_id, self.turn_id)
+            self._first_published = True
             self._delivered.add(message_id)
+            self._partial_sent.pop(message_id, None)
             self.store.update(self.turn_id, reply_text=self.view.joined_text()[:60000])
             self.store.event(
                 self.turn_id, "delivered",
-                {"id": message_id, "chars": len(text), "final": final},
+                {"id": message_id, "chars": len(out_text), "final": final},
             )
 
     def _sync_status_id(self) -> None:
