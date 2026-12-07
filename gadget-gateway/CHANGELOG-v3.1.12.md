@@ -41,9 +41,9 @@
 - Linux 旧 offset 测试在 Python 3.14 下仍会打印测试账本未关闭的 `ResourceWarning`；21 项全部通过，警告来自旧测试清理路径。
 - A–E 注入中的 fake Bot API 在 gateway 被 kill 时打印 `BrokenPipeError`，属于测试服写入已断开发送方的预期现象；五个场景均 PASS。
 
-## 部署与复审边界
+## 部署与复审
 
-- 本版本尚未部署三台生产节点。
-- 尚未连接真实 Telegram/Muse 做端到端验收。
-- 尚未提交巴巴 v3.1.12 复审。
-- 合并 PR 仍以巴巴确认无阻塞问题为前提。
+- 2026-12-08 已部署三台生产节点，服务均为 active；三模块 hash 与本轮验收记录一致。
+- 2026-12-08 已提交巴巴通过 side chat 复审；结论：**可以合并，无 P0/P1**。
+- 未连接真实 Telegram/Muse 做端到端验收。
+- 复审原文：`baba-review-v3112.md`（本地工作区）。
