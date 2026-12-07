@@ -206,6 +206,7 @@ class ApprovalSweepTest(unittest.IsolatedAsyncioTestCase):
         self.g.store._db.commit()
         with self.assertRaises(sqlite3.IntegrityError):
             self.g.store.update(execute_existing, status="running")
+        self.assertFalse(self.g.store._db.in_transaction)
         self.g.store._db.execute("DROP TRIGGER fail_turn_update")
         self.g.store._db.commit()
         execute_turn = self.g.store.create_turn(

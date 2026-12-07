@@ -373,7 +373,7 @@ class TurnDriver:
             try:
                 if self.turn_id in getattr(sub, "held_overflow", set()):
                     raise MemoryError("held event buffer overflow")
-                if not await sub.wait_ready(min(30.0, max(0.01, deadline - time.monotonic()))):
+                if not await sub.wait_ready(min(1.0, max(0.01, deadline - time.monotonic()))):
                     if self.turn_id in getattr(sub, "held_overflow", set()):
                         raise MemoryError("held event buffer overflow")
                     continue
@@ -420,7 +420,7 @@ class TurnDriver:
                 if not warned and remaining <= 0:
                     self._arm_event("resume_ready_timeout", {"waited": int(self.resume_ready_max_sec)})
                     warned = True
-                wait = min(30.0, deadline - now)
+                wait = min(1.0, deadline - now)
                 if await sub.wait_ready(wait if warned else min(wait, remaining)):
                     armed = await self._arm_and_release(sub, phase, before_send=before_send)
                     if armed is not None:

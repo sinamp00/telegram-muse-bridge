@@ -39,19 +39,38 @@ class FakeSub:
         self.held: dict[str, list[dict]] = {}
         self._held_bytes: dict[str, int] = {}
         self.held_overflow: set[str] = set()
-        self.connected = True
+        self._connected = True
+        self._ready_event = asyncio.Event()
+        self._ready_event.set()
+        self.account = "fake"
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    @connected.setter
+    def connected(self, value: bool) -> None:
+        self._connected = value
+        if value:
+            self._ready_event.set()
+        else:
+            self._ready_event.clear()
 
     def attach(self, turn_id: str, view: TurnView) -> None:
         self.views[turn_id] = view
-        last = next(reversed(self.views), None)
-        for key, item in self.views.items():
-            item.only_turn_on_session = key == last
+        self._assign_unbound_owner()
+
+    def _assign_unbound_owner(self) -> None:
+        last = next(reversed(self.views), None) if self.views else None
+        for key, view in self.views.items():
+            view.only_turn_on_session = key == last
 
     def detach(self, turn_id: str) -> None:
         self.views.pop(turn_id, None)
         self.held.pop(turn_id, None)
         self._held_bytes.pop(turn_id, None)
         self.held_overflow.discard(turn_id)
+        self._assign_unbound_owner()
 
     def hold(self, turn_id: str) -> None:
         if turn_id not in self.held:
@@ -66,17 +85,49 @@ class FakeSub:
         if view is None:
             return
         for event in events:
-            view.feed(event)
+            self._feed_view(turn_id, view, event)
+
+    def _feed_view(self, turn_id: str, view: TurnView, event: dict) -> None:
+        try:
+            emitted = view.feed(event)
+        except Exception:
+            return
+        for item in emitted:
+            kind, rest = item[0], item[1:]
+            if kind == "reply" and rest and hasattr(rest[0], "as_dict"):
+                if self.store is not None:
+                    try:
+                        self.store.save_reply(self.account, turn_id, rest[0])
+                    except Exception:
+                        pass
+                rest = (rest[0].as_dict(),)
+            elif kind == "task" and len(rest) >= 2 and isinstance(rest[1], str):
+                if self.store is not None:
+                    try:
+                        self.store.update(turn_id, task_id=rest[1])
+                    except Exception:
+                        pass
+            if self.store is not None:
+                try:
+                    self.store.event(turn_id, kind, rest)
+                except Exception:
+                    pass
         view.changed.set()
 
     async def wait_ready(self, timeout: float = 10.0) -> bool:
-        if not self.connected:
-            await asyncio.sleep(min(timeout, 0.01))  # emulate a yielding socket wait
-        return self.connected
+        if self.connected:
+            return True
+        try:
+            await asyncio.wait_for(self._ready_event.wait(), timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
 
     def feed(self, event: dict) -> None:
         for turn_id, view in list(self.views.items()):
             if turn_id in self.held:
+                if turn_id in self.held_overflow:
+                    continue
                 size = len(json.dumps(event, ensure_ascii=True).encode("ascii"))
                 if (len(self.held[turn_id]) >= ledger.MAX_HELD_EVENTS_PER_TURN or
                         self._held_bytes.get(turn_id, 0) + size > ledger.MAX_HELD_BYTES_PER_TURN):
@@ -87,14 +138,7 @@ class FakeSub:
                     self.held[turn_id].append(event)
                     self._held_bytes[turn_id] = self._held_bytes.get(turn_id, 0) + size
                 continue
-            if self.store is not None:
-                for item in view.feed(event):
-                    if item[0] == "task" and len(item) >= 3 and isinstance(item[2], str):
-                        self.store.update(turn_id, task_id=item[2])
-                    self.store.event(turn_id, item[0], item[1:])
-            else:
-                view.feed(event)
-            view.changed.set()
+            self._feed_view(turn_id, view, event)
 
 
 class FakeHub:
@@ -763,6 +807,7 @@ async def case_post_ack_held_reply_survives_arm_disconnect() -> None:
             assert not view.replies
             await asyncio.wait_for(driver._ready_task, 2)
         assert view.replies["m-held"].text == "held across disconnect"
+        assert [r["text"] for r in store.load_replies(turn)] == ["held across disconnect"]
         assert not driver._resume_pending
     finally:
         store.close()
@@ -793,7 +838,9 @@ async def case_waiter_overflow_fails_closed_while_disconnected() -> None:
                     "message_id": f"overflow-{i}", "display_text": "x",
                     "reply_to_message_id": "u-1",
                 }))
+            started = time.monotonic()
             await asyncio.wait_for(driver._ready_task, 2)
+            assert time.monotonic() - started < 2.0
         row = store.get(turn)
         assert row["status"] == "unknown" and not driver._resume_pending, row
         assert turn not in hub.sub.held and turn not in hub.sub.views
@@ -831,10 +878,26 @@ async def case_resume_arm_disconnect_keeps_full_deadline() -> None:
             hub.sub.connected = True
             await asyncio.wait_for(driver._ready_task, 2)
         assert view.replies["m-late"].text == "after 901 seconds"
+        assert [r["text"] for r in store.load_replies(turn)] == ["after 901 seconds"]
         assert not driver._resume_pending
     finally:
         store.close()
     print("  resume arm disconnect keeps full deadline ........ OK")
+
+
+async def case_fake_sub_detach_restores_unbound_owner() -> None:
+    store, _ = make_store()
+    try:
+        sub = FakeSub(store)
+        first, second = TurnView(None), TurnView(None)
+        sub.attach("first", first)
+        sub.attach("second", second)
+        assert first.only_turn_on_session is False and second.only_turn_on_session is True
+        sub.detach("second")
+        assert first.only_turn_on_session is True
+    finally:
+        store.close()
+    print("  fake subscription detach restores owner ......... OK")
 
 
 async def case_held_overflow_fails_closed() -> None:
@@ -851,6 +914,11 @@ async def case_held_overflow_fails_closed() -> None:
                         "message_id": f"flood-{i}", "display_text": "x",
                         "reply_to_message_id": "u-1",
                     }))
+                hub.sub.feed(ev("delta.message_done", {
+                    "message_id": "after-overflow", "display_text": "discard me",
+                    "reply_to_message_id": "u-1",
+                }))
+                assert hub.sub.held[turn] == []
             async def overflow_during(sub, phase, baseline=None):
                 await original(sub, phase, baseline)
                 flood()
@@ -1081,6 +1149,7 @@ async def main() -> int:
     await case_post_ack_held_reply_survives_arm_disconnect()
     await case_waiter_overflow_fails_closed_while_disconnected()
     await case_resume_arm_disconnect_keeps_full_deadline()
+    await case_fake_sub_detach_restores_unbound_owner()
     await case_held_overflow_fails_closed()
     await case_submit_waiter_late_reconnect()
     await case_held_deadline_detaches()
