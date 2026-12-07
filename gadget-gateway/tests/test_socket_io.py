@@ -13,9 +13,11 @@ import os
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import muse_delivery as ledger
 from muse_delivery import SubscriptionHub, TaskStore, TurnView, send_without_wait
 
 
@@ -112,6 +114,55 @@ async def main() -> int:
         await asyncio.sleep(0.3)
         assert view.replies["m-1"].text == "hi", view.replies
         print("  subscribe_chat streams into the turn view .......... OK")
+
+        # 2b. held buffers have real count/byte limits and explicit overflow.
+        hub_overflow = SubscriptionHub(account="overflow", socket_path=sock, store=store)
+        sub_overflow = await hub_overflow.ensure_ready(None, 5.0)
+        assert sub_overflow is not None
+        view_overflow = TurnView(None)
+        view_overflow.acknowledge({"message_id": "u-overflow"})
+        sub_overflow.attach("turn-overflow", view_overflow)
+        sub_overflow.hold("turn-overflow")
+        with patch.object(ledger, "MAX_HELD_EVENTS_PER_TURN", 2), \
+             patch.object(ledger, "MAX_HELD_BYTES_PER_TURN", 1024 * 1024):
+            for i in range(3):
+                await muse.push(ev("delta.message_done", {
+                    "message_id": f"held-{i}", "display_text": "held",
+                    "reply_to_message_id": "u-overflow",
+                }))
+            await asyncio.sleep(0.2)
+        assert "turn-overflow" in sub_overflow.held_overflow
+        assert sub_overflow._held["turn-overflow"] == []
+        sub_overflow.detach("turn-overflow")
+        view_bytes = TurnView(None)
+        view_bytes.acknowledge({"message_id": "u-bytes"})
+        sub_overflow.attach("turn-bytes", view_bytes)
+        sub_overflow.hold("turn-bytes")
+        with patch.object(ledger, "MAX_HELD_EVENTS_PER_TURN", 100), \
+             patch.object(ledger, "MAX_HELD_BYTES_PER_TURN", 1):
+            await muse.push(ev("delta.message_done", {
+                "message_id": "held-bytes", "display_text": "x",
+                "reply_to_message_id": "u-bytes",
+            }))
+            await asyncio.sleep(0.2)
+        assert "turn-bytes" in sub_overflow.held_overflow
+        sub_overflow.detach("turn-bytes")
+        view_surrogate = TurnView(None)
+        view_surrogate.acknowledge({"message_id": "u-surrogate"})
+        sub_overflow.attach("turn-surrogate", view_surrogate)
+        sub_overflow.hold("turn-surrogate")
+        await muse.push(ev("delta.message_done", {
+            "message_id": "held-surrogate", "display_text": "bad\ud800text",
+            "reply_to_message_id": "u-surrogate",
+        }))
+        await asyncio.sleep(0.2)
+        assert sub_overflow.connected
+        assert "turn-surrogate" not in sub_overflow.held_overflow
+        sub_overflow.release("turn-surrogate")
+        assert view_surrogate.replies["held-surrogate"].text == "badtext"
+        sub_overflow.detach("turn-surrogate")
+        await hub_overflow.shutdown()
+        print("  held caps and surrogate handling stay alive ....... OK")
 
         # 3. drop -> gap opened -> reconnect -> gap closed, stream alive again
         await muse.drop_subscribers()

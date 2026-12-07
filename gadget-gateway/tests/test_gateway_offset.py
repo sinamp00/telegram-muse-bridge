@@ -22,13 +22,14 @@ import unittest
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(_HERE))
+_GW_DIR = _HERE.parent if (_HERE.parent / 'tg_muse_ondemand_gateway.py').is_file() else _HERE
+sys.path.insert(0, str(_GW_DIR))
 
 # Load the gateway under either name so the test works both in the flat review
 # package (gw.py) and in the repository layout (tg_muse_ondemand_gateway.py).
 gateway_mod = None
 for _name in ("tg_muse_ondemand_gateway.py", "gw.py"):
-    _path = _HERE / _name
+    _path = _GW_DIR / _name
     if _path.is_file():
         _spec = importlib.util.spec_from_file_location("gateway_mod", _path)
         gateway_mod = importlib.util.module_from_spec(_spec)
@@ -328,14 +329,14 @@ class ReplyPersistenceTest(unittest.TestCase):
         self.assertLess(a1, 0)
         self.assertNotEqual(f("cq-1", 0), f("cq-2", 0))
 
-    def test_callback_unknown_terminal_and_attempt(self) -> None:
+    def test_callback_unknown_terminal_is_irreversible(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             store = TaskStore(str(Path(tmp) / "t.sqlite3"))
             self.assertTrue(store.note_callback("t", "cq-1", "ap-1", "approve",
                                                 chat_id=1, msg_id=5, actor="u"))
-            self.assertEqual(store.bump_callback_attempt("t", "cq-1"), 1)
-            self.assertEqual(store.bump_callback_attempt("t", "cq-1"), 2)
             store.mark_callback_unknown("t", "cq-1")
+            store.mark_callback_submitted("t", "cq-1")  # stale ack cannot reopen/erase warning
+            self.assertEqual(len(store.pending_callback_notices()), 1)
             self.assertEqual(store.pending_callbacks(), [])
             self.assertFalse(store.note_callback("t", "cq-1", "ap-1", "approve",
                                                  chat_id=1, msg_id=5, actor="u"))
