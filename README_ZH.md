@@ -1,4 +1,4 @@
-# Telegram Muse Bridge Plus (v3.0.5)
+# Telegram Muse Bridge Plus (v3.1.2)
 
 > [English](README.md) | **简体中文** | [Mode 2 按需唤醒部署手册](gadget-gateway/DEPLOY.md) | [Mode 1 架构与运维手册](docs/ARCHITECTURE_AND_OPS.md)
 
@@ -10,7 +10,7 @@
 
 ## 两种部署模式对比
 
-| 特性 | **Mode 1：VM 内免服务器版（v2.1.0）** | **Mode 2：Gadget SDK 按需唤醒版（v3.0.5）** |
+| 特性 | **Mode 1：VM 内免服务器版（v2.1.0）** | **Mode 2：Gadget SDK 按需唤醒版（v3.1.2）** |
 | :--- | :--- | :--- |
 | **硬件/VPS 要求** | **零服务器**（直接跑在 Muse VM 内） | Linux VPS（单机或 A1+GCP 多机）+ 一次性蓝牙配对 [muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk/tree/main/linux) |
 | **24 小时随叫随到** | 受限于 Muse 云端 VM 空闲自动休眠 | **真正 24 小时秒级唤醒**（网关常驻监听 Telegram，有消息才拉起 Muse） |

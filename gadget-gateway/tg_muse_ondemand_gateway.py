@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""On-demand multi-account Telegram gateway for Meta Muse Gadget SDK (v3.0.5).
+"""On-demand multi-account Telegram gateway for Meta Muse Gadget SDK (v3.1.7).
 
 Part of telegram-muse-bridge (Dual-Mode Architecture: In-VM Bridge + Gadget Gateway).
 
@@ -41,6 +41,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from muse_delivery import (
+    DEFAULT_NO_EVENT_STALE_SEC,
+    DEFAULT_TURN_MAX_SEC,
+    SubscriptionHub,
+    TaskStore,
+    TurnView,
+)
+from muse_turn_driver import TurnDriver
 
 log = logging.getLogger("tg_muse_gateway")
 
@@ -147,6 +156,9 @@ class GatewayConfig:
     poll_timeout_sec: int = 30
     watchdog_interval_sec: int = 15
     state_file: str = "/var/lib/tg-muse-gateway/state.json"
+    turn_db: str = "/var/lib/tg-muse-gateway/turns.sqlite3"
+    no_event_stale_sec: int = DEFAULT_NO_EVENT_STALE_SEC
+    turn_max_sec: int = DEFAULT_TURN_MAX_SEC
     telegram_api_base: str = "https://api.telegram.org"
     on_record_script: str | None = None
     inbox_dir: str = DEFAULT_INBOX_DIR
@@ -284,6 +296,11 @@ def load_config(path: str | Path) -> GatewayConfig:
         poll_timeout_sec=int(raw.get("poll_timeout_sec", 30)),
         watchdog_interval_sec=int(raw.get("watchdog_interval_sec", 15)),
         state_file=str(raw.get("state_file", "/var/lib/tg-muse-gateway/state.json")),
+        turn_db=str(raw.get("turn_db", "/var/lib/tg-muse-gateway/turns.sqlite3")),
+        no_event_stale_sec=max(
+            60, int(raw.get("no_event_stale_sec") or DEFAULT_NO_EVENT_STALE_SEC)
+        ),
+        turn_max_sec=max(300, int(raw.get("turn_max_sec") or DEFAULT_TURN_MAX_SEC)),
         telegram_api_base=str(raw.get("telegram_api_base", "https://api.telegram.org")).rstrip("/"),
         on_record_script=on_record,
         inbox_dir=os.path.expanduser(str(raw.get("inbox_dir") or DEFAULT_INBOX_DIR)),
@@ -308,6 +325,23 @@ def make_session_id(chat_id: int, thread_id: int | None, epoch: int = 0) -> str:
             f"telegram-muse-bridge:{chat_id}:{thread_id or 0}:{epoch}",
         )
     )
+
+
+# Marker on the machine-generated approval receipt. Reserved for the gateway:
+# any user-typed message starting with it is dropped (see _process_message).
+APPROVAL_RECEIPT_PREFIX = "[审批回执"
+
+
+def approval_dedup_id(callback_query_id: str, attempt: int) -> int:
+    """Stable negative dedup key for an approval verdict attempt.
+
+    Real Telegram message ids are positive, so a negative derived id can never
+    collide with a user message. Binding (callback_query_id, attempt) lets a
+    rejected verdict be re-submitted under a fresh key while the card's real
+    msg_id is still used for reply threading.
+    """
+    h = uuid.uuid5(uuid.NAMESPACE_URL, f"approval:{callback_query_id}:{attempt}").int
+    return -((h % 2_000_000_000) + 1)
 
 
 def split_telegram_text(text: str, limit: int = TG_MAX_CHARS) -> list[str]:
@@ -388,7 +422,7 @@ class TelegramClient:
     async def get_updates(self, offset: int | None, timeout_sec: int) -> list[dict[str, Any]]:
         payload: dict[str, Any] = {
             "timeout": timeout_sec,
-            "allowed_updates": ["message"],
+            "allowed_updates": ["message", "callback_query"],
         }
         if offset is not None:
             payload["offset"] = offset
@@ -461,6 +495,30 @@ class TelegramClient:
             )
         except Exception:
             pass
+
+    async def answer_callback_query(
+        self, callback_query_id: str, text: str | None = None, show_alert: bool = False
+    ) -> None:
+        """Acknowledge a button tap so the Telegram client stops its spinner."""
+        payload: dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text:
+            payload["text"] = text
+            payload["show_alert"] = show_alert
+        try:
+            await self.call("answerCallbackQuery", payload, timeout=10.0)
+        except Exception as exc:
+            log.debug("answerCallbackQuery failed: %s", exc)
+
+    async def clear_inline_keyboard(self, chat_id: int, message_id: int) -> None:
+        """Remove the inline buttons from an already-sent message."""
+        try:
+            await self.call(
+                "editMessageReplyMarkup",
+                {"chat_id": chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}},
+                timeout=10.0,
+            )
+        except Exception as exc:
+            log.debug("editMessageReplyMarkup failed: %s", exc)
 
     def _download_sync(self, file_path: str, timeout: float, limit: int = MAX_IMAGE_BYTES) -> bytes:
         url = f"{self.file_base_url}/{urllib.parse.quote(file_path)}"
@@ -548,6 +606,8 @@ class AccountRuntime:
     chat_sessions: dict[str, dict[str, Any]] = field(default_factory=dict)
     # 0-wake group ambient buffer keyed by chat_key
     ambient_buffers: dict[str, deque[dict[str, Any]]] = field(default_factory=dict)
+    # Long-lived subscribe_chat streams for this account
+    hub: "SubscriptionHub | None" = None
 
     def _chat_key(self, chat_id: int, thread_id: int | None) -> str:
         return f"{chat_id}:{thread_id or 0}"
@@ -730,14 +790,213 @@ class AccountRuntime:
             return True
 
 
+class TelegramNotifier:
+    """Minimal delivery surface for one turn.
+
+    One editable status line records what Muse is doing; each finished assistant
+    message is published as its own Telegram message. Step 3 replaces the status
+    line's contents with live streaming; the interface stays the same.
+    """
+
+    def __init__(
+        self,
+        rt: AccountRuntime,
+        chat_id: int,
+        thread_id: int | None,
+        reply_to: int | None,
+        status_msg_id: int | None = None,
+        *,
+        parse_mode: str = "HTML",
+    ) -> None:
+        self.rt = rt
+        self.chat_id = chat_id
+        self.thread_id = thread_id
+        self.reply_to = reply_to
+        self.status_msg_id = status_msg_id
+        self.parse_mode = parse_mode
+        self._status_text = ""
+
+    @property
+    def has_status(self) -> bool:
+        return self.status_msg_id is not None
+
+    @property
+    def status_id(self) -> int | None:
+        return self.status_msg_id
+
+    async def ensure_status(self, text: str) -> None:
+        if self.status_msg_id is not None:
+            await self.set_status(text)
+            return
+        notice = await self.rt.tg.send_message(
+            self.chat_id,
+            f"⏳ {text}",
+            reply_to_message_id=self.reply_to,
+            thread_id=self.thread_id,
+        )
+        self.status_msg_id = notice.get("message_id")
+        self._status_text = text
+
+    async def set_status(self, text: str) -> None:
+        if self.status_msg_id is None:
+            await self.ensure_status(text)
+            return
+        if text == self._status_text:
+            return
+        self._status_text = text
+        prefix = "" if text[:1] in ("✅", "⏹", "⚠️", "❌") else "⏳ "
+        await self.rt.tg.edit_message(self.chat_id, self.status_msg_id, f"{prefix}{text}")
+
+    async def publish(self, text: str, *, first: bool) -> None:
+        for idx, chunk in enumerate(split_telegram_text(text)):
+            rendered, mode = render_telegram_chunk(chunk, self.parse_mode)
+            await self.rt.tg.send_message(
+                self.chat_id,
+                rendered,
+                reply_to_message_id=self.reply_to if (first and idx == 0) else None,
+                thread_id=self.thread_id,
+                parse_mode=mode,
+            )
+
+
 class Gateway:
     def __init__(self, cfg: GatewayConfig) -> None:
         self.cfg = cfg
         self.stop_event = asyncio.Event()
         self.runtimes: list[AccountRuntime] = []
         self.offsets: dict[str, int] = {}
+        self._confirmed: dict[str, int] = {}
+        self._inflight_updates: dict[str, set[int]] = {}
+        self._done_updates: dict[str, set[int]] = {}
+        self._retry_updates: dict[str, dict[int, dict[str, Any]]] = {}
+        self._update_failures: dict[tuple[str, int], int] = {}
         self.sessions_state: dict[str, dict[str, Any]] = {}
+        self.store = TaskStore(cfg.turn_db)
+        self.session_locks: dict[str, asyncio.Lock] = {}
+        self._handler_tasks: set[asyncio.Task] = set()
         self._load_state()
+
+    def _spawn_guard(self, rt: AccountRuntime, upd_id: int, upd: dict, handler) -> None:
+        task = asyncio.create_task(self._guard_update(rt, upd_id, upd, handler))
+        self._handler_tasks.add(task)
+        task.add_done_callback(self._handler_tasks.discard)
+
+    async def _guard_update(self, rt: AccountRuntime, upd_id: int, upd: dict, handler) -> None:
+        """Run one update handler without ever losing or pinning the watermark.
+
+        A failed id is kept as a *gap* (it still blocks the watermark) and
+        retried with backoff via Telegram redelivery. Only after three failures
+        is it confirmed and the user told, so a transient bug cannot silently
+        drop a message nor freeze the whole chat.
+        """
+        account = rt.cfg.name
+        try:
+            await handler
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._inflight_updates.get(account, set()).discard(upd_id)
+            # An update that was already confirmed (offset advanced past it) will
+            # never be redelivered by Telegram. Putting it into retry would pin
+            # the watermark forever. A post-confirm turn failure is recovered by
+            # resume/redelivery instead, so drop it here.
+            confirmed = self._confirmed.get(account, 0)
+            already = upd_id <= confirmed
+            if not already:
+                try:
+                    already = self.store.was_processed(account, upd_id)
+                except Exception:
+                    already = False
+            if already:
+                self._retry_updates.get(account, {}).pop(upd_id, None)
+                self._update_failures.pop((account, upd_id), None)
+                log.warning(
+                    "[%s] update %s failed after confirm; turn recovery will handle it",
+                    account, upd_id,
+                )
+                return
+            key = (account, upd_id)
+            failures = self._update_failures.get(key, 0) + 1
+            self._update_failures[key] = failures
+            log.exception("[%s] update %s failed (%d/3)", account, upd_id, failures)
+            if failures >= 3:
+                self._update_failures.pop(key, None)
+                self._retry_updates.get(account, {}).pop(upd_id, None)
+                self._confirm_update(account, upd_id)
+                await self._notify_update_failed(rt, upd, upd_id)
+            else:
+                self._retry_updates.setdefault(account, {})[upd_id] = {
+                    "upd": upd,
+                    "failures": failures,
+                    "next_at": time.monotonic() + 2.0 * failures,
+                }
+
+    async def _notify_update_failed(self, rt: AccountRuntime, upd: dict, upd_id: int) -> None:
+        msg = upd.get("message") or (upd.get("callback_query") or {}).get("message") or {}
+        chat = msg.get("chat") or {}
+        chat_id = chat.get("id")
+        if chat_id is None:
+            return
+        try:
+            await rt.tg.send_message(
+                int(chat_id),
+                f"❌ 这条消息（update {upd_id}）连续处理失败，已跳过，请重新发一次。",
+                thread_id=msg.get("message_thread_id"),
+            )
+        except Exception:
+            log.warning("[%s] could not notify failed update %s", rt.cfg.name, upd_id)
+
+    def _confirm_update(self, account: str, upd_id: int | None) -> None:
+        """Advance the persisted Telegram offset once an update is durably handled.
+
+        Telegram treats ``offset=N`` as "I have consumed everything below N" and
+        will never send those updates again. Persisting the offset the moment an
+        update is *read* therefore turns a crash mid-handling into a lost user
+        message. We keep the read cursor in memory and only persist a watermark
+        that all earlier updates have actually reached. Failed-but-retrying ids
+        block the watermark just like in-flight ones.
+        """
+        if upd_id is None:
+            return
+        upd_id = int(upd_id)
+        # Durable dedup first: even if the state file write below fails, a
+        # redelivery of this update is recognised and never executed twice.
+        try:
+            self.store.note_processed(account, upd_id)
+        except Exception:
+            log.warning("[%s] could not record processed update %s", account, upd_id)
+        pending = self._inflight_updates.setdefault(account, set())
+        pending.discard(upd_id)
+        retry = self._retry_updates.setdefault(account, {})
+        retry.pop(upd_id, None)
+        # Purge any stale retry id already at/below the confirmed watermark; it
+        # can never be redelivered and must not pin the watermark.
+        confirmed = self._confirmed.get(account, 0)
+        for stale in [i for i in retry if i <= confirmed]:
+            retry.pop(stale, None)
+            self._update_failures.pop((account, stale), None)
+        done = self._done_updates.setdefault(account, set())
+        done.add(upd_id)
+        blockers = pending | set(retry)
+        watermark = min(blockers) - 1 if blockers else max(done)
+        if watermark > self._confirmed.get(account, 0):
+            self._confirmed[account] = watermark
+            self.offsets[account] = watermark + 1
+            for old in [i for i in done if i <= watermark]:
+                done.discard(old)
+            self._save_state()
+
+    def get_session_lock(self, account: str, session_id: str | None) -> asyncio.Lock:
+        """Serialize turns per Muse chat.
+
+        Events on a shared chat carry no request id, only a parent message id.
+        Running two turns on one chat at once would make attribution ambiguous,
+        so the second waits instead of interleaving.
+        """
+        key = f"{account}:{session_id or '__main__'}"
+        if key not in self.session_locks:
+            self.session_locks[key] = asyncio.Lock()
+        return self.session_locks[key]
 
     def _load_state(self) -> None:
         p = Path(self.cfg.state_file)
@@ -746,6 +1005,10 @@ class Gateway:
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
             self.offsets = {str(k): int(v) for k, v in data.get("offsets", {}).items()}
+            # The persisted offset is a *confirmation watermark*, not "the last
+            # update we happened to see". Telegram drops every update below it,
+            # so it may only advance once the update is durably handled.
+            self._confirmed = {name: max(0, off - 1) for name, off in self.offsets.items()}
             sessions = data.get("sessions", {})
             if isinstance(sessions, dict):
                 self.sessions_state = sessions
@@ -756,17 +1019,37 @@ class Gateway:
         self.sessions_state[rt.cfg.name] = rt.chat_sessions
         self._save_state()
 
-    def _save_state(self) -> None:
+    def _save_state(self) -> bool:
         p = Path(self.cfg.state_file)
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
             tmp = p.with_suffix(".tmp")
-            payload = {"offsets": self.offsets, "sessions": self.sessions_state}
-            tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            payload = {
+                "offsets": {
+                    name: self._confirmed[name] + 1
+                    for name in self.offsets
+                    if self._confirmed.get(name, 0) > 0
+                },
+                "sessions": self.sessions_state,
+            }
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
             os.chmod(tmp, 0o600)
             tmp.replace(p)
+            try:
+                dir_fd = os.open(str(p.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+            return True
         except Exception as exc:
             log.warning("Could not save state file %s: %s", p, exc)
+            return False
 
     def _is_authorized(self, msg: dict[str, Any]) -> bool:
         user_id = msg.get("from", {}).get("id")
@@ -776,6 +1059,15 @@ class Gateway:
         if chat_id is not None and int(chat_id) in self.cfg.allowed_chat_ids:
             return True
         return False
+
+    def _is_authorized_callback(self, cq: dict[str, Any]) -> bool:
+        """Approval taps are stricter than messages: only allowed *users* may decide.
+
+        Chat-level authorization is deliberately NOT honored here. If a group were
+        whitelisted, every member of it could otherwise approve a privileged action.
+        """
+        user_id = (cq.get("from") or {}).get("id")
+        return user_id is not None and int(user_id) in self.cfg.allowed_user_ids
 
     def route_group_message(self, rt: AccountRuntime, msg: dict[str, Any], text: str) -> tuple[str, str]:
         """3-way routing for authorized messages: returns ('WAKE'|'AMBIENT', cleaned_text)."""
@@ -984,6 +1276,7 @@ class Gateway:
     async def _handle_command(
         self, rt: AccountRuntime, cmd: str, chat_id: int, thread_id: int | None, msg_id: int
     ) -> bool:
+        reply_to = msg_id or None
         base_cmd = cmd.split()[0].split("@")[0].lower()
         if base_cmd == "/status":
             active = await rt.is_service_active()
@@ -1002,18 +1295,18 @@ class Gateway:
                 f"当前会话：{sid}\n"
                 f"空闲休眠：{rt.cfg.idle_timeout_sec}s"
             )
-            await rt.tg.send_message(chat_id, text, reply_to_message_id=msg_id, thread_id=thread_id)
+            await rt.tg.send_message(chat_id, text, reply_to_message_id=reply_to, thread_id=thread_id)
             return True
 
         if base_cmd == "/sleep":
             if rt.in_flight > 0:
                 await rt.tg.send_message(
-                    chat_id, "⏳ 当前还有回复在进行中，结束后会自动休眠。", reply_to_message_id=msg_id, thread_id=thread_id
+                    chat_id, "⏳ 当前还有回复在进行中，结束后会自动休眠。", reply_to_message_id=reply_to, thread_id=thread_id
                 )
             else:
                 stopped = await rt.sleep_now(reason="manual /sleep")
                 reply = "💤 已立即休眠，已断开 Muse 连接。" if stopped else "💤 本来就处于休眠状态。"
-                await rt.tg.send_message(chat_id, reply, reply_to_message_id=msg_id, thread_id=thread_id)
+                await rt.tg.send_message(chat_id, reply, reply_to_message_id=reply_to, thread_id=thread_id)
             return True
 
         if base_cmd == "/new":
@@ -1024,7 +1317,7 @@ class Gateway:
                 chat_id,
                 f"🆕 已创建第 {total} 个侧会话：{sid[:8]}…（尚未唤醒 Muse，发下一条消息时生效）\n"
                 f"之后用 /sessions 查看列表、/use {total} 切回来。",
-                reply_to_message_id=msg_id,
+                reply_to_message_id=reply_to,
                 thread_id=thread_id,
             )
             return True
@@ -1035,7 +1328,7 @@ class Gateway:
             await rt.tg.send_message(
                 chat_id,
                 "💬 已切回 Muse 主对话（发下一条消息时生效）",
-                reply_to_message_id=msg_id,
+                reply_to_message_id=reply_to,
                 thread_id=thread_id,
             )
             return True
@@ -1058,7 +1351,7 @@ class Gateway:
                     lines.append(f"当前在 {current} 号侧会话")
                 lines.append("切换 /use <序号> · 回主对话 /main · 重命名 /rename <序号> <名称>")
                 text = "\n".join(lines)
-            await rt.tg.send_message(chat_id, text, reply_to_message_id=msg_id, thread_id=thread_id)
+            await rt.tg.send_message(chat_id, text, reply_to_message_id=reply_to, thread_id=thread_id)
             return True
 
         if base_cmd in ("/use", "/switch"):
@@ -1067,7 +1360,7 @@ class Gateway:
                 await rt.tg.send_message(
                     chat_id,
                     "用法：/use <序号>，序号 0 代表主对话。先发 /sessions 看列表。",
-                    reply_to_message_id=msg_id,
+                    reply_to_message_id=reply_to,
                     thread_id=thread_id,
                 )
                 return True
@@ -1076,7 +1369,7 @@ class Gateway:
                 rt.use_main_session(chat_id, thread_id)
                 self._remember_sessions(rt)
                 await rt.tg.send_message(
-                    chat_id, "💬 已切回 Muse 主对话（下一条消息生效）", reply_to_message_id=msg_id, thread_id=thread_id
+                    chat_id, "💬 已切回 Muse 主对话（下一条消息生效）", reply_to_message_id=reply_to, thread_id=thread_id
                 )
                 return True
             sid = rt.select_session(chat_id, thread_id, epoch)
@@ -1084,7 +1377,7 @@ class Gateway:
                 await rt.tg.send_message(
                     chat_id,
                     f"没有 {epoch} 号侧会话，发 /sessions 查看现有列表。",
-                    reply_to_message_id=msg_id,
+                    reply_to_message_id=reply_to,
                     thread_id=thread_id,
                 )
                 return True
@@ -1092,7 +1385,7 @@ class Gateway:
             await rt.tg.send_message(
                 chat_id,
                 f"✅ 已切换到 {epoch} 号侧会话 {sid[:8]}…（下一条消息生效）",
-                reply_to_message_id=msg_id,
+                reply_to_message_id=reply_to,
                 thread_id=thread_id,
             )
             return True
@@ -1101,7 +1394,7 @@ class Gateway:
             parts = cmd.split(maxsplit=2)
             if len(parts) < 3 or not parts[1].isdigit():
                 await rt.tg.send_message(
-                    chat_id, "用法：/rename <序号> <名称>", reply_to_message_id=msg_id, thread_id=thread_id
+                    chat_id, "用法：/rename <序号> <名称>", reply_to_message_id=reply_to, thread_id=thread_id
                 )
                 return True
             epoch = int(parts[1])
@@ -1112,14 +1405,14 @@ class Gateway:
             await rt.tg.send_message(
                 chat_id,
                 f"✅ {epoch} 号已命名为「{label}」" if ok else f"没有 {epoch} 号侧会话。",
-                reply_to_message_id=msg_id,
+                reply_to_message_id=reply_to,
                 thread_id=thread_id,
             )
             return True
 
         if base_cmd in ("/start", "/help"):
             help_text = (
-                f"Muse 按需唤醒网关 v3.0.5 · 账号 {rt.cfg.name}\n\n"
+                f"Muse 按需唤醒网关 v3.1.7 · 账号 {rt.cfg.name}\n\n"
                 "直接发文字、图片或文件（≤20 MiB）即可自动唤醒 Muse 并对话，空闲后自动断连休眠。\n云 VM 休眠后首次唤醒需 2–10 分钟（冷启动），等待期间我会持续更新进度。\n"
                 "文件会下载到本机 inbox，并把绝对路径交给 Muse 用 file.read / system.run 读取。\n"
                 "可用命令（不会唤醒 Muse）：\n"
@@ -1131,7 +1424,7 @@ class Gateway:
                 "/rename <序号> <名称> — 给侧会话起名\n"
                 "/main — 切回 Muse 主对话"
             )
-            await rt.tg.send_message(chat_id, help_text, reply_to_message_id=msg_id, thread_id=thread_id)
+            await rt.tg.send_message(chat_id, help_text, reply_to_message_id=reply_to, thread_id=thread_id)
             return True
 
         return False
@@ -1168,27 +1461,79 @@ class Gateway:
                 "（Muse 云 VM 冷启动通常 2–10 分钟，就绪后会立刻回复）",
             )
 
-    async def _process_message(self, rt: AccountRuntime, msg: dict[str, Any]) -> None:
+    def _close_outbox_if_delivered(self, rt: AccountRuntime, existing: dict, on_submitted) -> None:
+        """Close an approval outbox row on dedup only if the verdict reached Muse.
+
+        acked / submitted / running / resumed / finished / empty -> the verdict
+        was handed to Muse, safe to mark submitted. submitting / pending -> still
+        in flight, keep pending for the next sweep. rejected / unknown -> leave
+        pending; the sweep retries rejected with a fresh dedup key and
+        terminalizes unknown (it may have run, so retry is unsafe).
+        """
+        if on_submitted is None:
+            return
+        state = existing.get("submit_state")
+        status = existing.get("status")
+        if state == "acked" or status in ("submitted", "running", "resumed", "finished", "empty"):
+            try:
+                on_submitted(existing["turn_id"])
+            except Exception:
+                log.warning("[%s] on_submitted hook failed (dedup)", rt.cfg.name)
+        else:
+            log.info("[%s] approval turn %s dedup hit but submit_state=%s status=%s; "
+                     "outbox kept pending for sweep", rt.cfg.name,
+                     existing["turn_id"][:8], state, status)
+
+    async def _process_message(
+        self, rt: AccountRuntime, msg: dict[str, Any], internal: bool = False,
+        upd_id: int | None = None, on_submitted=None, dedup_msg_id: int | None = None,
+    ) -> None:
         if not self._is_authorized(msg):
             log.debug("[%s] DROP unauthorized message from %s", rt.cfg.name, msg.get("from", {}).get("id"))
+            self._confirm_update(rt.cfg.name, upd_id)
             return
 
         chat_id = int(msg["chat"]["id"])
-        msg_id = int(msg["message_id"])
+        msg_id = int(msg.get("message_id") or 0)
+        # Telegram rejects reply_to_message_id=0; treat it as "no reply anchor".
+        reply_to = msg_id or None
+        # Approval retries bind a fresh dedup key (callback_query_id + attempt)
+        # so a rejected verdict can be re-submitted without hitting the old
+        # turn's dedup. The real card msg_id is still used for reply threading.
+        dedup_id = dedup_msg_id if dedup_msg_id is not None else msg_id
         thread_id = msg.get("message_thread_id")
         raw_text = (msg.get("text") or msg.get("caption") or "").strip()
         has_photo = bool(msg.get("photo"))
         attachment = describe_attachment(msg)
         has_file = attachment is not None
 
+        # Anti-forgery: the approval receipt is synthesized by this gateway only.
+        # A human typing the same prefix must never reach Muse as a verdict.
+        if not internal and raw_text.startswith(APPROVAL_RECEIPT_PREFIX):
+            log.warning(
+                "[%s] DROP forged approval receipt typed by user %s: %s",
+                rt.cfg.name,
+                msg.get("from", {}).get("id"),
+                raw_text[:80],
+            )
+            self._confirm_update(rt.cfg.name, upd_id)
+            return
+
         if not raw_text and not has_photo and not has_file:
+            self._confirm_update(rt.cfg.name, upd_id)
             return
 
         if raw_text.startswith("/"):
             if await self._handle_command(rt, raw_text, chat_id, thread_id, msg_id):
+                self._confirm_update(rt.cfg.name, upd_id)
                 return
 
-        outcome, cleaned_text = self.route_group_message(rt, msg, raw_text)
+        # Internal approval receipts must never be consumed as group ambient
+        # context; they are a direct verdict destined for Muse.
+        if internal:
+            outcome, cleaned_text = "DIRECT", raw_text
+        else:
+            outcome, cleaned_text = self.route_group_message(rt, msg, raw_text)
         if outcome == "AMBIENT":
             sender = (
                 msg.get("from", {}).get("username")
@@ -1197,6 +1542,7 @@ class Gateway:
             )
             if raw_text:
                 rt.append_ambient(chat_id, thread_id, sender, raw_text)
+            self._confirm_update(rt.cfg.name, upd_id)
             return
 
         if not cleaned_text and has_photo:
@@ -1208,6 +1554,27 @@ class Gateway:
         # prompt (which may include a saved file path) is known.
         ambient_items = rt.pop_ambient_context(chat_id, thread_id)
         outbound_text = cleaned_text
+
+        # Dedup before any side effect (wake, download, queue notice): a
+        # redelivered update whose turn already exists must not wake the VM or
+        # re-run attachments. Keyed by (account, chat_id, message_id).
+        if dedup_id:
+            existing = self.store.turn_by_user_msg(rt.cfg.name, chat_id, dedup_id)
+            if existing is not None:
+                log.warning(
+                    "[%s] duplicate update for tg msg %s (turn %s already created); "
+                    "confirming offset without resubmitting",
+                    rt.cfg.name, msg_id, existing["turn_id"][:8],
+                )
+                self.store.event(
+                    existing["turn_id"], "duplicate_update_ignored",
+                    {"upd_id": upd_id, "bot_msg_id": msg_id},
+                )
+                # Close the outbox only if the verdict actually reached Muse;
+                # otherwise leave it pending for the sweep to retry/terminalize.
+                self._close_outbox_if_delivered(rt, existing, on_submitted)
+                self._confirm_update(rt.cfg.name, upd_id)
+                return
 
         chat_lock = rt.get_chat_lock(chat_id, thread_id)
         async with chat_lock:
@@ -1224,7 +1591,7 @@ class Gateway:
                         chat_id,
                         f"⏳ 正在唤醒 {rt.cfg.name} …\n"
                         "（Muse 云 VM 冷启动通常 2–10 分钟，就绪后会立刻回复）",
-                        reply_to_message_id=msg_id,
+                        reply_to_message_id=reply_to,
                         thread_id=thread_id,
                     )
                     wake_notice_id = notice.get("message_id")
@@ -1256,9 +1623,10 @@ class Gateway:
                         await rt.tg.send_message(
                             chat_id,
                             f"❌ {save_error}",
-                            reply_to_message_id=msg_id,
+                            reply_to_message_id=reply_to,
                             thread_id=thread_id,
                         )
+                        self._confirm_update(rt.cfg.name, upd_id)
                         return
                     if inline_image is not None:
                         image_payload = inline_image
@@ -1272,60 +1640,111 @@ class Gateway:
                     outbound_text = f"[群聊近期上下文]\n{ctx_lines}\n\n[当前向你提问]\n{outbound_text}"
 
                 session_id = rt.resolve_session_id(chat_id, thread_id)
-
-                result = await rt.sock.send_and_wait(
-                    message=outbound_text,
-                    wait_sec=rt.cfg.reply_timeout_sec,
-                    session_id=session_id,
-                    image=image_payload,
-                )
-                rt.last_active_at = time.monotonic()
-
-                if wake_notice_id is not None:
-                    await rt.tg.delete_message(chat_id, wake_notice_id)
-                    wake_notice_id = None
-
-                if not result.get("ok"):
-                    err = result.get("error") or str(result)
+                session_lock = self.get_session_lock(rt.cfg.name, session_id)
+                if session_lock.locked():
                     await rt.tg.send_message(
                         chat_id,
-                        f"⚠️ 发送失败：{err}",
-                        reply_to_message_id=msg_id,
+                        "⏳ 这个会话上一条任务还在跑（Muse 只能串行处理同一会话），"
+                        "你这条已排队，前面的结束后自动开始。",
+                        reply_to_message_id=reply_to,
                         thread_id=thread_id,
                     )
-                    return
 
-                reply_text = result.get("reply")
-                if not isinstance(reply_text, str):
-                    detail = result.get("detail") or "未收到回复"
-                    await rt.tg.send_message(
-                        chat_id,
-                        f"⚠️ 消息已送达 Muse，但未等到回复：{detail}",
-                        reply_to_message_id=msg_id,
+                async with session_lock:
+                    existing = (
+                        self.store.turn_by_user_msg(rt.cfg.name, chat_id, dedup_id)
+                        if dedup_id else None
+                    )
+                    if existing is not None:
+                        log.warning(
+                            "[%s] duplicate update for tg msg %s (turn %s already created); "
+                            "confirming offset without resubmitting",
+                            rt.cfg.name, msg_id, existing["turn_id"][:8],
+                        )
+                        self.store.event(
+                            existing["turn_id"], "duplicate_update_ignored",
+                            {"upd_id": upd_id, "bot_msg_id": msg_id},
+                        )
+                        self._close_outbox_if_delivered(rt, existing, on_submitted)
+                        self._confirm_update(rt.cfg.name, upd_id)
+                        return
+                    turn_id = self.store.create_turn(
+                        account=rt.cfg.name,
+                        session_id=session_id,
+                        session_key=rt._chat_key(chat_id, thread_id),
+                        chat_id=chat_id,
                         thread_id=thread_id,
+                        user_tg_msg_id=dedup_id,
                     )
-                    return
+                    # The request is now on disk: a crash from here on is handled
+                    # by _resume_open_turns(), so Telegram may forget the update.
+                    self._confirm_update(rt.cfg.name, upd_id)
+                    view = TurnView(session_id)
+                    notifier = TelegramNotifier(
+                        rt, chat_id, thread_id, reply_to, wake_notice_id,
+                        parse_mode=rt.cfg.parse_mode,
+                    )
+                    driver = TurnDriver(
+                        account=rt.cfg.name,
+                        turn_id=turn_id,
+                        session_id=session_id,
+                        socket_path=rt.cfg.socket_path,
+                        store=self.store,
+                        hub=rt.hub,
+                        view=view,
+                        notifier=notifier,
+                        no_event_stale_sec=self.cfg.no_event_stale_sec,
+                        turn_max_sec=self.cfg.turn_max_sec,
+                    )
+                    self.store.update(turn_id, status="submitting")
+                    log.info("[%s] turn %s start chat=%s session=%s",
+                             rt.cfg.name, turn_id[:8], chat_id, session_id or "main")
+                    ok, err = await driver.submit(
+                        outbound_text,
+                        image=image_payload,
+                        ready_timeout=float(rt.cfg.wake_timeout_sec),
+                    )
+                    if ok:
+                        self.store.update(
+                            turn_id,
+                            meta=json.dumps({"status_msg_id": notifier.status_msg_id}),
+                        )
+                        # The verdict/request has actually reached Muse: let the
+                        # caller (approval outbox) mark itself submitted now, not
+                        # after the whole possibly hour-long turn runs.
+                        if on_submitted is not None:
+                            try:
+                                on_submitted(turn_id)
+                            except Exception:
+                                log.warning("[%s] on_submitted hook failed", rt.cfg.name)
+                    if not ok:
+                        if notifier.status_msg_id is not None:
+                            await notifier.set_status(f"⚠️ {err}")
+                        else:
+                            await rt.tg.send_message(
+                                chat_id,
+                                f"⚠️ {err}",
+                                reply_to_message_id=reply_to,
+                                thread_id=thread_id,
+                            )
+                        return
 
-                if result.get("partial"):
-                    reply_text += f"\n\n[注：等待超时，Muse 可能仍在继续生成 ({result.get('detail', '')})]"
+                    status = await driver.run()
+                    reply_text = view.joined_text()
+                    rt.last_active_at = time.monotonic()
+                    log.info("[%s] turn %s end status=%s chars=%d task=%s",
+                             rt.cfg.name, turn_id[:8], status,
+                             len(reply_text), view.task_result or "")
 
-                for idx, chunk in enumerate(split_telegram_text(reply_text)):
-                    rendered, mode = render_telegram_chunk(chunk, rt.cfg.parse_mode)
-                    await rt.tg.send_message(
-                        chat_id,
-                        rendered,
-                        reply_to_message_id=msg_id if idx == 0 else None,
-                        thread_id=thread_id,
-                        parse_mode=mode,
-                    )
-
-                if self.cfg.on_record_script:
-                    asyncio.create_task(
-                        self._fire_on_record_hook(rt, chat_id, thread_id, msg_id, "user", cleaned_text)
-                    )
-                    asyncio.create_task(
-                        self._fire_on_record_hook(rt, chat_id, thread_id, msg_id, "assistant", reply_text)
-                    )
+                    if self.cfg.on_record_script and reply_text.strip():
+                        asyncio.create_task(
+                            self._fire_on_record_hook(rt, chat_id, thread_id, msg_id, "user", cleaned_text)
+                        )
+                        asyncio.create_task(
+                            self._fire_on_record_hook(
+                                rt, chat_id, thread_id, msg_id, "assistant", reply_text
+                            )
+                        )
             except TimeoutError as exc:
                 log.warning("[%s] Wake timed out: %s", rt.cfg.name, exc)
                 if wake_notice_id is not None:
@@ -1335,19 +1754,20 @@ class Gateway:
                     f"❌ Muse 云 VM 在 {rt.cfg.wake_timeout_sec} 秒内仍未上线（{rt.cfg.name}）。\n"
                     "本机 musegadget 服务还在后台持续重连；打开 Muse 网页端或 APP 进入该账号可立刻把 VM 唤醒，"
                     "就绪后再发一次即可。",
-                    reply_to_message_id=msg_id,
+                    reply_to_message_id=reply_to,
                     thread_id=thread_id,
                 )
-            except Exception as exc:
+                # Terminal, user-visible failure: confirm so the watermark moves
+                # and the user is expected to retry manually.
+                self._confirm_update(rt.cfg.name, upd_id)
+            except Exception:
                 log.exception("[%s] Error handling message", rt.cfg.name)
                 if wake_notice_id is not None:
                     await rt.tg.delete_message(chat_id, wake_notice_id)
-                await rt.tg.send_message(
-                    chat_id,
-                    f"❌ 处理失败：{exc}",
-                    reply_to_message_id=msg_id,
-                    thread_id=thread_id,
-                )
+                # Propagate to _guard_update: it retries with backoff and only
+                # confirms (with a user notice) after repeated failure, so a
+                # transient error neither drops the message nor pins the offset.
+                raise
             finally:
                 wake_progress_stop.set()
                 if wake_progress_task is not None:
@@ -1358,6 +1778,128 @@ class Gateway:
                 await asyncio.gather(typing_task, return_exceptions=True)
                 rt.in_flight -= 1
                 rt.last_active_at = time.monotonic()
+
+    async def _process_callback(
+        self, rt: AccountRuntime, cq: dict[str, Any], upd_id: int | None = None
+    ) -> None:
+        """Handle an inline-keyboard tap (approve/deny) coming from Telegram.
+
+        Previously the gateway only polled `message` updates, so approval cards
+        rendered but nothing ever consumed the tap: the client spun forever and
+        Muse never learned the verdict. v3.0.6 subscribes to `callback_query` and
+        turns the verdict into a normal inbound message for Muse.
+        """
+        cq_id = cq.get("id")
+        data = (cq.get("data") or "").strip()
+        origin = cq.get("message") or {}
+        chat = origin.get("chat") or {}
+        chat_id = chat.get("id")
+        msg_id = origin.get("message_id")
+        thread_id = origin.get("message_thread_id")
+        actor = (cq.get("from") or {}).get("id")
+
+        if not self._is_authorized_callback(cq):
+            log.warning(
+                "[%s] DROP unauthorized approval tap from %s (data=%s)",
+                rt.cfg.name,
+                actor,
+                data[:40],
+            )
+            if cq_id:
+                await rt.tg.answer_callback_query(cq_id, "无权操作", show_alert=True)
+            self._confirm_update(rt.cfg.name, upd_id)
+            return
+
+        match = re.match(r"^(approve|deny)[:/](.+)$", data)
+        if not match:
+            log.info("[%s] ignore unrecognized callback data: %s", rt.cfg.name, data[:60])
+            if cq_id:
+                await rt.tg.answer_callback_query(cq_id, "未知按钮")
+            self._confirm_update(rt.cfg.name, upd_id)
+            return
+
+        approved = match.group(1) == "approve"
+        approval_id = match.group(2).strip()
+        stamp = datetime.now().strftime("%H:%M:%S")
+        decided_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+        label = "✅ 已同意" if approved else "❌ 已拒绝"
+
+        # Outbox: record the verdict durably BEFORE any side effect. A redelivered
+        # callback whose verdict already reached Muse is skipped; one that was
+        # recorded but never delivered (crash/timeout mid-submit) is re-attempted.
+        if cq_id:
+            needs_delivery = self.store.note_callback(
+                rt.cfg.name, str(cq_id), approval_id,
+                "approve" if approved else "deny",
+                chat_id=int(chat_id) if chat_id is not None else None,
+                thread_id=thread_id,
+                msg_id=int(msg_id) if msg_id is not None else None,
+                actor=str(actor),
+            )
+            if not needs_delivery:
+                log.info("[%s] callback %s already submitted, ignored", rt.cfg.name, cq_id)
+                self._confirm_update(rt.cfg.name, upd_id)
+                return
+
+        # 1) stop the client-side spinner immediately
+        if cq_id:
+            await rt.tg.answer_callback_query(cq_id, label)
+
+        # 2) freeze the card: drop the buttons and stamp the verdict on it
+        if chat_id is not None and msg_id is not None:
+            await rt.tg.clear_inline_keyboard(int(chat_id), int(msg_id))
+            original = (origin.get("text") or "").strip()
+            if original:
+                await rt.tg.edit_message(
+                    int(chat_id), int(msg_id), f"{original}\n\n{label} · {stamp}"
+                )
+
+        if chat_id is None:
+            log.warning("[%s] approval %s has no chat, verdict dropped", rt.cfg.name, approval_id)
+            self._confirm_update(rt.cfg.name, upd_id)
+            return
+
+        log.info(
+            "[%s] approval %s -> %s by user %s", rt.cfg.name, approval_id, match.group(1), actor
+        )
+
+        # 3) hand the verdict to Muse as a regular inbound message
+        synthetic: dict[str, Any] = {
+            "message_id": int(msg_id) if msg_id is not None else 0,
+            "chat": chat,
+            "from": cq.get("from") or {},
+            "text": (
+                f"{APPROVAL_RECEIPT_PREFIX} · 网关注入]\n"
+                f"approval_id: {approval_id}\n"
+                f"verdict: {'approve' if approved else 'deny'}\n"
+                f"decided_at: {decided_iso}\n"
+                f"decided_by: {actor}\n"
+                "source: telegram_inline_keyboard\n"
+                "note: 本消息由网关依据 Telegram 按钮回调机器生成，用户无法伪造"
+                "（网关会丢弃用户手打的同前缀文本）。请据此继续或终止对应计划。"
+            ),
+        }
+        if thread_id is not None:
+            synthetic["message_thread_id"] = thread_id
+        # Mark the outbox submitted only when the verdict actually reaches Muse
+        # (submit acked), via the on_submitted hook — not merely because a turn
+        # row exists. A rejected/unknown submit leaves it pending for the sweep.
+        cq_key = str(cq_id) if cq_id else None
+        account = rt.cfg.name
+
+        def _mark_submitted(_turn_id: str) -> None:
+            if cq_key:
+                self.store.mark_callback_submitted(account, cq_key)
+
+        # Pass upd_id so the watermark advances at create_turn, not after the
+        # whole (possibly hour-long) approval turn runs. Bind the dedup key to
+        # (callback_query_id, attempt=0) so a later rejected retry can use a
+        # fresh key; the card's real msg_id still anchors the reply.
+        await self._process_message(
+            rt, synthetic, internal=True, upd_id=upd_id, on_submitted=_mark_submitted,
+            dedup_msg_id=approval_dedup_id(cq_key, 0) if cq_key else None,
+        )
+        self._confirm_update(rt.cfg.name, upd_id)
 
     async def _poll_account(self, rt: AccountRuntime) -> None:
         while not self.stop_event.is_set():
@@ -1381,16 +1923,53 @@ class Gateway:
         backoff = 2.0
         while not self.stop_event.is_set():
             try:
-                offset = self.offsets.get(rt.cfg.name)
+                # Poll from the confirmation watermark, never from "the last id we
+                # saw": Telegram confirms everything below the offset we send, so
+                # any gap here would silently drop a request the process has not
+                # finished handling yet. Already-tracked ids are skipped below.
+                name = rt.cfg.name
+                confirmed = self._confirmed.get(name, 0)
+                offset = confirmed + 1 if confirmed else None
                 updates = await rt.tg.get_updates(offset, self.cfg.poll_timeout_sec)
                 backoff = 2.0
+                inflight = self._inflight_updates.setdefault(name, set())
+                done = self._done_updates.setdefault(name, set())
+                retry = self._retry_updates.setdefault(name, {})
+                now = time.monotonic()
+                dispatched = 0
                 for upd in updates:
                     upd_id = int(upd["update_id"])
-                    self.offsets[rt.cfg.name] = upd_id + 1
-                    self._save_state()
+                    if upd_id <= confirmed or upd_id in done or upd_id in inflight:
+                        continue
+                    if self.store.was_processed(name, upd_id):
+                        self._confirm_update(name, upd_id)
+                        continue
+                    pending_retry = retry.get(upd_id)
+                    if pending_retry is not None and now < pending_retry["next_at"]:
+                        continue
+                    inflight.add(upd_id)
+                    retry.pop(upd_id, None)
+                    dispatched += 1
                     msg = upd.get("message")
                     if msg:
-                        asyncio.create_task(self._process_message(rt, msg))
+                        self._spawn_guard(
+                            rt, upd_id, upd,
+                            self._process_message(rt, msg, upd_id=upd_id),
+                        )
+                        continue
+                    cq = upd.get("callback_query")
+                    if cq:
+                        self._spawn_guard(
+                            rt, upd_id, upd,
+                            self._process_callback(rt, cq, upd_id=upd_id),
+                        )
+                        continue
+                    self._confirm_update(name, upd_id)
+                # Every id in this batch was already known: Telegram long-poll
+                # returns instantly while the watermark is blocked, so throttle
+                # instead of spinning.
+                if updates and dispatched == 0:
+                    await asyncio.sleep(1.0)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -1412,12 +1991,313 @@ class Gateway:
             for rt in self.runtimes:
                 if rt.in_flight > 0:
                     continue
+                # A turn the gateway is still tracking counts as activity even if
+                # this process did not start it (restart, or driver detached).
+                running = self.store.count_open(rt.cfg.name)
+                if running:
+                    rt.last_active_at = now
+                    continue
                 if rt.awake and rt.last_active_at > 0 and (now - rt.last_active_at) >= rt.cfg.idle_timeout_sec:
                     await rt.sleep_now(reason=f"idle {rt.cfg.idle_timeout_sec}s")
 
+    async def _resume_open_turns(self) -> None:
+        """Reattach to turns that were still running when the gateway stopped.
+
+        The SDK has no replay cursor, so anything Muse emitted while we were
+        down is gone. We record the gap explicitly instead of pretending the
+        transcript is complete, and we never resend: a resent request would run
+        the task twice.
+        """
+        await self._redeliver_pending()
+        # Re-deliver approval verdicts stranded by a crash immediately, rather
+        # than waiting a full 300s sweep period.
+        try:
+            await self._sweep_pending_callbacks()
+        except Exception:
+            log.warning("startup callback sweep failed", exc_info=True)
+        rows = self.store.open_turns()
+        if not rows:
+            return
+        by_name = {rt.cfg.name: rt for rt in self.runtimes}
+        live = [r for r in rows if r.get("status") in ("submitted", "resumed")]
+        unknown = [r for r in rows if r.get("status") not in ("submitted", "resumed")]
+        for row in unknown:
+            self.store.update(row["turn_id"], status="unknown")
+            self.store.event(
+                row["turn_id"], "restart_unknown",
+                {"submit_state": row.get("submit_state"), "status": row.get("status")},
+            )
+            # The offset was confirmed when the turn row was written, so Telegram
+            # will not resend this update. If the crash came before Muse
+            # acknowledged it, the request is gone: say so instead of staying
+            # silent. Resubmitting would risk running the task twice.
+            rt = by_name.get(row.get("account"))
+            try:
+                meta = json.loads(row.get("meta") or "{}")
+            except Exception:
+                meta = {}
+            if (
+                rt is not None
+                and row.get("chat_id") is not None
+                and not meta.get("unknown_notified")
+            ):
+                try:
+                    await rt.tg.send_message(
+                        int(row["chat_id"]),
+                        "⚠️ 网关重启时上一条消息还没确认送达 Muse，可能已经丢了，请重新发一次。",
+                        thread_id=row.get("thread_id"),
+                    )
+                except Exception as exc:
+                    log.warning("[%s] could not notify unknown turn %s: %s",
+                                row.get("account"), row["turn_id"][:8], exc)
+                    continue
+                meta["unknown_notified"] = True
+                self.store.update(row["turn_id"], meta=json.dumps(meta))
+        for row in live:
+            rt = by_name.get(row.get("account"))
+            if rt is None or rt.hub is None:
+                continue
+            turn_id = row["turn_id"]
+            chat_id, thread_id = row.get("chat_id"), row.get("thread_id")
+            status_msg_id = None
+            try:
+                meta = json.loads(row.get("meta") or "{}")
+                status_msg_id = meta.get("status_msg_id")
+            except Exception:
+                pass
+            view = TurnView(row.get("session_id"))
+            notifier = TelegramNotifier(
+                rt, chat_id, thread_id, None, status_msg_id, parse_mode=rt.cfg.parse_mode
+            )
+            driver = TurnDriver(
+                account=rt.cfg.name,
+                turn_id=turn_id,
+                session_id=row.get("session_id"),
+                socket_path=rt.cfg.socket_path,
+                store=self.store,
+                hub=rt.hub,
+                view=view,
+                notifier=notifier,
+                no_event_stale_sec=self.cfg.no_event_stale_sec,
+                turn_max_sec=self.cfg.turn_max_sec,
+            )
+            self.store.update(turn_id, status="resumed")
+            log.info("[%s] resuming turn %s after restart", rt.cfg.name, turn_id[:8])
+            try:
+                await notifier.ensure_status("已恢复跟踪（重启期间的增量丢失）")
+            except Exception:
+                pass
+            asyncio.create_task(self._drive_resumed(driver, rt))
+
+    async def _redeliver_pending(self) -> None:
+        """Republish text that was received but never reached Telegram.
+
+        Message granularity: a turn whose first reply landed but whose second
+        failed must still redeliver the second one. Runs at startup and
+        periodically, oldest first, so an outage longer than one sweep does not
+        strand a body forever.
+        """
+        by_name = {rt.cfg.name: rt for rt in self.runtimes}
+        for row in self.store.undelivered_replies():
+            rt = by_name.get(row.get("account"))
+            if rt is None:
+                continue
+            full = row.get("text") or ""
+            prefix = row.get("sent_prefix") or ""
+            if prefix and not full.startswith(prefix):
+                prefix = ""
+            # Only the unsent suffix, in the raw-text coordinate system: a
+            # partial whose leading text already reached Telegram must not be
+            # republished from the start, and a stale prefix resets cleanly.
+            text = full[len(prefix):].strip()
+            done = bool(row.get("done"))
+            if not text:
+                if done:
+                    self.store.note_delivered(row["account"], row["muse_msg_id"], row["turn_id"])
+                continue
+            try:
+                meta = json.loads(row.get("meta") or "{}")
+            except Exception:
+                meta = {}
+            notifier = TelegramNotifier(
+                rt, row.get("chat_id"), row.get("thread_id"), None,
+                meta.get("status_msg_id"), parse_mode=rt.cfg.parse_mode,
+            )
+            try:
+                await notifier.publish(text, first=True)
+            except Exception as exc:
+                log.warning("[%s] could not redeliver %s of turn %s: %s",
+                            rt.cfg.name, row["muse_msg_id"], row["turn_id"][:8], exc)
+                continue
+            if done:
+                self.store.note_delivered(row["account"], row["muse_msg_id"], row["turn_id"])
+            else:
+                self.store.note_partial_sent(row["account"], row["muse_msg_id"], full)
+            self.store.event(
+                row["turn_id"], "redelivered_after_restart",
+                {"id": row["muse_msg_id"], "chars": len(text), "suffix_from": len(prefix)},
+            )
+            log.info("[%s] redelivered %s of turn %s (%d chars, suffix from %d)",
+                     rt.cfg.name, row["muse_msg_id"], row["turn_id"][:8], len(text), len(prefix))
+
+        # Legacy fallback: turns written before per-reply persistence existed.
+        for row in self.store.undelivered_finished():
+            if self.store.has_replies(row["turn_id"]):
+                continue
+            rt = by_name.get(row.get("account"))
+            if rt is None:
+                continue
+            text = (row.get("reply_text") or "").strip()
+            if not text:
+                continue
+            try:
+                meta = json.loads(row.get("meta") or "{}")
+            except Exception:
+                meta = {}
+            if meta.get("redelivered"):
+                continue
+            notifier = TelegramNotifier(
+                rt, row.get("chat_id"), row.get("thread_id"), None,
+                meta.get("status_msg_id"), parse_mode=rt.cfg.parse_mode,
+            )
+            try:
+                await notifier.publish(text, first=True)
+            except Exception as exc:
+                log.warning("[%s] could not redeliver turn %s: %s",
+                            rt.cfg.name, row["turn_id"][:8], exc)
+                continue
+            self.store.note_delivered(row["account"], f"turn:{row['turn_id']}", row["turn_id"])
+            meta["redelivered"] = True
+            self.store.update(row["turn_id"], meta=json.dumps(meta))
+            self.store.event(row["turn_id"], "redelivered_after_restart", {"chars": len(text)})
+            log.info("[%s] redelivered turn %s after restart (%d chars)",
+                     rt.cfg.name, row["turn_id"][:8], len(text))
+
+    async def _sweep_pending_callbacks(self) -> None:
+        """Re-deliver approval verdicts recorded but never handed to Muse.
+
+        State-aware: a dedup hit only closes the outbox when the verdict reached
+        Muse (acked/submitted/...). An in-flight turn stays pending. A rejected
+        verdict is retried under a fresh (callback_query_id, attempt) dedup key.
+        An unknown submit is terminalized (it may have run) and the chat is
+        notified, so it never auto-retries nor sweeps forever.
+        """
+        by_name = {rt.cfg.name: rt for rt in self.runtimes}
+        for row in self.store.pending_callbacks():
+            rt = by_name.get(row.get("account"))
+            if rt is None:
+                continue
+            chat_id = row.get("chat_id")
+            if chat_id is None:
+                log.warning("[%s] pending callback %s has no chat_id (legacy row); "
+                            "needs manual review", rt.cfg.name, row["callback_query_id"])
+                continue
+            account = row["account"]
+            cq_key = row["callback_query_id"]
+            attempt = int(row.get("attempt") or 0)
+            key_id = approval_dedup_id(cq_key, attempt)
+            existing = self.store.turn_by_user_msg(account, int(chat_id), key_id)
+            if existing is None and attempt == 0 and (row.get("msg_id") or 0):
+                # Pre-v3.1.7 turns were keyed by the real card msg_id; recognise
+                # them so an upgrade does not re-deliver an already-handled verdict.
+                existing = self.store.turn_by_user_msg(
+                    account, int(chat_id), int(row["msg_id"])
+                )
+            if existing is not None:
+                state = existing.get("submit_state")
+                status = existing.get("status")
+                if state == "acked" or status in (
+                    "submitted", "running", "resumed", "finished", "empty"
+                ):
+                    self.store.mark_callback_submitted(account, cq_key)
+                    continue
+                if state == "unknown" or status == "unknown":
+                    # May have run: never auto-retry. Terminalize + notify.
+                    self.store.mark_callback_unknown(account, cq_key)
+                    self.store.event(existing["turn_id"], "callback_unknown_terminal",
+                                     {"approval_id": row.get("approval_id")})
+                    try:
+                        await rt.tg.send_message(
+                            int(chat_id),
+                            f"⚠️ 审批 {row.get('approval_id')} 的提交结果未知（可能已执行），"
+                            "为避免重复执行不再自动重试，请人工核对后决定是否重发。",
+                            thread_id=row.get("thread_id"),
+                        )
+                    except Exception:
+                        log.warning("[%s] failed to notify unknown approval %s",
+                                    account, row.get("approval_id"))
+                    continue
+                if state == "rejected" or status == "failed":
+                    # Muse explicitly did not run it: safe to retry under a new key.
+                    attempt = self.store.bump_callback_attempt(account, cq_key)
+                    key_id = approval_dedup_id(cq_key, attempt)
+                else:
+                    # submitting / pending: still in flight, wait for next sweep.
+                    continue
+            msg_id = row.get("msg_id") or 0
+            synthetic: dict[str, Any] = {
+                "message_id": int(msg_id),
+                "chat": {"id": int(chat_id)},
+                "from": {"id": row.get("actor") or ""},
+                "text": (
+                    f"{APPROVAL_RECEIPT_PREFIX} · 网关注入]\n"
+                    f"approval_id: {row.get('approval_id')}\n"
+                    f"verdict: {row.get('verdict')}\n"
+                    f"decided_by: {row.get('actor')}\n"
+                    "source: telegram_inline_keyboard\n"
+                    "note: 本消息由网关依据 Telegram 按钮回调机器生成，用户无法伪造"
+                    "（网关会丢弃用户手打的同前缀文本）。请据此继续或终止对应计划。"
+                ),
+            }
+            if row.get("thread_id") is not None:
+                synthetic["message_thread_id"] = row["thread_id"]
+
+            def _mark(_turn_id: str, _a: str = account, _c: str = cq_key) -> None:
+                self.store.mark_callback_submitted(_a, _c)
+
+            # Run each re-delivery as its own task so a long approval turn does
+            # not stall the redelivery loop or other pending callbacks. The hook
+            # marks submitted at ack time, not after the whole turn.
+            task = asyncio.create_task(
+                self._process_message(rt, synthetic, internal=True, on_submitted=_mark,
+                                      dedup_msg_id=key_id)
+            )
+            self._handler_tasks.add(task)
+            task.add_done_callback(self._handler_tasks.discard)
+            log.info("[%s] re-delivering pending approval %s (attempt %d)",
+                     rt.cfg.name, row.get("approval_id"), attempt)
+
+    async def _redelivery_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=300.0)
+                break
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await self._redeliver_pending()
+            except Exception:
+                log.warning("periodic redelivery sweep failed", exc_info=True)
+            try:
+                await self._sweep_pending_callbacks()
+            except Exception:
+                log.warning("periodic callback sweep failed", exc_info=True)
+
+    async def _drive_resumed(self, driver: TurnDriver, rt: AccountRuntime) -> None:
+        lock = self.get_session_lock(driver.account, driver.session_id)
+        try:
+            async with lock:
+                rt.in_flight += 1
+                try:
+                    await driver.resume()
+                    await driver.run()
+                finally:
+                    rt.in_flight -= 1
+        except Exception:
+            log.exception("[%s] resumed turn %s failed", rt.cfg.name, driver.turn_id[:8])
     async def run(self) -> None:
         log.info(
-            "Gateway v3.0.5 starting (HTML renderer: %s, fence splitter: %s)",
+            "Gateway v3.1.7 starting (HTML renderer: %s, fence splitter: %s)",
             "enabled" if _MD_TO_HTML is not None else "fallback-plain",
             "enabled" if _FENCE_SPLIT_TEXT is not None else "fallback-basic",
         )
@@ -1447,17 +2327,51 @@ class Gateway:
                 )
             self.runtimes.append(rt)
 
+        for rt in self.runtimes:
+            rt.hub = SubscriptionHub(
+                account=rt.cfg.name,
+                socket_path=rt.cfg.socket_path,
+                store=self.store,
+            )
+
         tasks = [asyncio.create_task(self._poll_account(rt)) for rt in self.runtimes]
         tasks.append(asyncio.create_task(self._idle_watchdog()))
+        tasks.append(asyncio.create_task(self._resume_open_turns()))
+        tasks.append(asyncio.create_task(self._redelivery_loop()))
+
+        # 本机语音入口：voicepilot-turns -> 本 Unix Socket -> 多吉咖啡/duoji
+        try:
+            import voice_entry
+        except ImportError:
+            log.info("Voice entry not installed on this host; Telegram path unaffected")
+        except Exception:
+            log.exception("Voice entry failed to import; Telegram path unaffected")
+        else:
+            try:
+                tasks.append(asyncio.create_task(voice_entry.serve(self)))
+                log.info("Voice entry enabled (local Unix socket)")
+            except Exception:
+                log.exception("Voice entry failed to start; Telegram path unaffected")
 
         await self.stop_event.wait()
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        # Drain in-flight update handlers before tearing down the hub/store, so
+        # a SIGTERM mid-handler cannot leave a task writing to a closed ledger.
+        handlers = list(self._handler_tasks)
+        for t in handlers:
+            t.cancel()
+        if handlers:
+            await asyncio.gather(*handlers, return_exceptions=True)
+        for rt in self.runtimes:
+            if rt.hub is not None:
+                await rt.hub.shutdown()
+        self.store.close()
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="On-demand Telegram gateway for Meta Muse Gadget SDK (v3.0.3)")
+    parser = argparse.ArgumentParser(description="On-demand Telegram gateway for Meta Muse Gadget SDK (v3.1.7)")
     parser.add_argument("--config", required=True, help="Path to JSON config file")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
     args = parser.parse_args()
@@ -1487,3 +2401,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
