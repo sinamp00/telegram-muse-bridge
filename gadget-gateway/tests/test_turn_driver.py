@@ -31,7 +31,7 @@ def ev(name: str, payload: dict, seq: int | None = None) -> dict:
 
 
 class FakeSub:
-    def __init__(self, store: TaskStore | None = None) -> None:
+    def __init__(self, store: TaskStore | None = None, account: str = "t") -> None:
         self.views: dict[str, TurnView] = {}
         self.store = store
         self.last_seq = 0
@@ -42,7 +42,7 @@ class FakeSub:
         self._connected = True
         self._ready_event = asyncio.Event()
         self._ready_event.set()
-        self.account = "fake"
+        self.account = account
 
     @property
     def connected(self) -> bool:
@@ -125,9 +125,9 @@ class FakeSub:
 
     def feed(self, event: dict) -> None:
         for turn_id, view in list(self.views.items()):
+            if turn_id in self.held_overflow:
+                continue
             if turn_id in self.held:
-                if turn_id in self.held_overflow:
-                    continue
                 size = len(json.dumps(event, ensure_ascii=True).encode("ascii"))
                 if (len(self.held[turn_id]) >= ledger.MAX_HELD_EVENTS_PER_TURN or
                         self._held_bytes.get(turn_id, 0) + size > ledger.MAX_HELD_BYTES_PER_TURN):
@@ -142,8 +142,8 @@ class FakeSub:
 
 
 class FakeHub:
-    def __init__(self, store: TaskStore | None = None) -> None:
-        self.sub = FakeSub(store)
+    def __init__(self, store: TaskStore | None = None, account: str = "t") -> None:
+        self.sub = FakeSub(store, account=account)
 
     async def ensure_ready(self, session_id, timeout):
         return self.sub
@@ -644,8 +644,8 @@ async def case_running_task_id_persisted() -> None:
 
 class NotReadyHub:
     """ensure_ready returns None (brand-new side chat), get returns the sub."""
-    def __init__(self, store: TaskStore | None = None) -> None:
-        self.sub = FakeSub(store)
+    def __init__(self, store: TaskStore | None = None, account: str = "t") -> None:
+        self.sub = FakeSub(store, account=account)
 
     async def ensure_ready(self, session_id, timeout):
         return None
@@ -807,11 +807,69 @@ async def case_post_ack_held_reply_survives_arm_disconnect() -> None:
             assert not view.replies
             await asyncio.wait_for(driver._ready_task, 2)
         assert view.replies["m-held"].text == "held across disconnect"
-        assert [r["text"] for r in store.load_replies(turn)] == ["held across disconnect"]
+        assert [(r["account"], r["text"]) for r in store.load_replies(turn)] == [("t", "held across disconnect")]
         assert not driver._resume_pending
     finally:
         store.close()
     print("  post-ack held reply survives arm disconnect ....... OK")
+
+
+async def case_wait_for_arm_overflow_while_blocked() -> None:
+    store, _ = make_store()
+    try:
+        hub, notifier = FakeHub(store), FakeNotifier()
+        view, turn = TurnView(None), new_turn(store)
+        driver = build(store, hub, view, notifier, turn)
+        hub.sub.connected = False
+        with patch.object(ledger, "MAX_HELD_EVENTS_PER_TURN", 2), \
+             patch.object(ledger, "MAX_HELD_BYTES_PER_TURN", 1024 * 1024), \
+             patch.object(drv, "send_without_wait", new_callable=AsyncMock) as send:
+            task = asyncio.create_task(driver.submit("test"))
+            await asyncio.sleep(0.05)
+            for i in range(3):
+                hub.sub.feed(ev("delta.message_done", {
+                    "message_id": f"arm-overflow-{i}", "display_text": "x",
+                    "reply_to_message_id": "u-1",
+                }))
+            started = time.monotonic()
+            ok, error = await asyncio.wait_for(task, 2)
+            assert time.monotonic() - started < 2.0
+            assert not ok and error
+            send.assert_not_awaited()
+        row = store.get(turn)
+        assert (row["status"], row["submit_state"]) == ("failed", "rejected"), row
+    finally:
+        store.close()
+    print("  wait-for-arm overflow while blocked fails closed .. OK")
+
+
+async def case_post_ack_overflow_while_waiting_ready() -> None:
+    store, _ = make_store()
+    try:
+        hub, notifier = NotReadyHub(store), FakeNotifier()
+        view, turn = TurnView(None), new_turn(store)
+        driver = build(store, hub, view, notifier, turn)
+        hub.sub.connected = False
+        with patch.object(ledger, "MAX_HELD_EVENTS_PER_TURN", 2), \
+             patch.object(ledger, "MAX_HELD_BYTES_PER_TURN", 1024 * 1024), \
+             patch.object(drv, "send_without_wait", new_callable=AsyncMock,
+                          return_value=await fake_send_ok()):
+            task = asyncio.create_task(driver.submit("test"))
+            await asyncio.sleep(0.05)
+            for i in range(3):
+                hub.sub.feed(ev("delta.message_done", {
+                    "message_id": f"post-ack-overflow-{i}", "display_text": "x",
+                    "reply_to_message_id": "u-1",
+                }))
+            started = time.monotonic()
+            ok, error = await asyncio.wait_for(task, 2)
+            assert time.monotonic() - started < 2.0
+            assert not ok and error
+        row = store.get(turn)
+        assert row["status"] == "unknown", row
+    finally:
+        store.close()
+    print("  post-ack overflow while waiting fails closed ..... OK")
 
 
 async def case_waiter_overflow_fails_closed_while_disconnected() -> None:
@@ -833,6 +891,8 @@ async def case_waiter_overflow_fails_closed_while_disconnected() -> None:
             ok, error = await driver.submit("test")
             assert ok, error
             assert driver._resume_pending
+            await asyncio.sleep(0.05)
+            assert not driver._ready_task.done()
             for i in range(3):
                 hub.sub.feed(ev("delta.message_done", {
                     "message_id": f"overflow-{i}", "display_text": "x",
@@ -878,14 +938,14 @@ async def case_resume_arm_disconnect_keeps_full_deadline() -> None:
             hub.sub.connected = True
             await asyncio.wait_for(driver._ready_task, 2)
         assert view.replies["m-late"].text == "after 901 seconds"
-        assert [r["text"] for r in store.load_replies(turn)] == ["after 901 seconds"]
+        assert [(r["account"], r["text"]) for r in store.load_replies(turn)] == [("t", "after 901 seconds")]
         assert not driver._resume_pending
     finally:
         store.close()
     print("  resume arm disconnect keeps full deadline ........ OK")
 
 
-async def case_fake_sub_detach_restores_unbound_owner() -> None:
+async def case_fake_sub_matches_overflow_and_owner_semantics() -> None:
     store, _ = make_store()
     try:
         sub = FakeSub(store)
@@ -895,9 +955,32 @@ async def case_fake_sub_detach_restores_unbound_owner() -> None:
         assert first.only_turn_on_session is False and second.only_turn_on_session is True
         sub.detach("second")
         assert first.only_turn_on_session is True
+
+        turn = new_turn(store)
+        view = TurnView(None)
+        view.acknowledge({"message_id": "u-overflow"})
+        sub.attach(turn, view)
+        sub.hold(turn)
+        with patch.object(ledger, "MAX_HELD_EVENTS_PER_TURN", 1), \
+             patch.object(ledger, "MAX_HELD_BYTES_PER_TURN", 1024 * 1024):
+            sub.feed(ev("delta.message_done", {
+                "message_id": "overflow-1", "display_text": "x",
+                "reply_to_message_id": "u-overflow",
+            }))
+            sub.feed(ev("delta.message_done", {
+                "message_id": "overflow-2", "display_text": "x",
+                "reply_to_message_id": "u-overflow",
+            }))
+        assert turn in sub.held_overflow
+        sub.release(turn)
+        sub.feed(ev("delta.message_done", {
+            "message_id": "after-release", "display_text": "must not persist",
+            "reply_to_message_id": "u-overflow",
+        }))
+        assert not view.replies and store.load_replies(turn) == []
     finally:
         store.close()
-    print("  fake subscription detach restores owner ......... OK")
+    print("  fake subscription overflow/owner semantics ........ OK")
 
 
 async def case_held_overflow_fails_closed() -> None:
@@ -1147,9 +1230,11 @@ async def main() -> int:
     await case_seq_floor_audit_is_best_effort()
     await case_disconnect_during_arm_retries()
     await case_post_ack_held_reply_survives_arm_disconnect()
+    await case_wait_for_arm_overflow_while_blocked()
+    await case_post_ack_overflow_while_waiting_ready()
     await case_waiter_overflow_fails_closed_while_disconnected()
     await case_resume_arm_disconnect_keeps_full_deadline()
-    await case_fake_sub_detach_restores_unbound_owner()
+    await case_fake_sub_matches_overflow_and_owner_semantics()
     await case_held_overflow_fails_closed()
     await case_submit_waiter_late_reconnect()
     await case_held_deadline_detaches()

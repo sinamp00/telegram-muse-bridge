@@ -216,17 +216,29 @@ class TurnDriver:
             self._record(item)
 
         if not pre_ready:
-            if await sub.wait_ready(10.0):
-                # Snapshot has landed: arm the floor from the post-snapshot seq
-                # (bound replies are exempt), then release the held events. A
-                # disconnect during arm keeps the hold and retries to deadline.
-                armed = await self._arm_and_release(sub, "submit")
-                if armed is False:
+            ready_deadline = time.monotonic() + 10.0
+            while time.monotonic() < ready_deadline:
+                if self.turn_id in getattr(sub, "held_overflow", set()):
+                    self._fail_tracking(sub, "submit", MemoryError("held event buffer overflow"))
                     return False, self._arm_error or "订阅基线建立失败。"
-                if armed is None:
-                    self.deadline_override = time.monotonic() + 900.0
-                    self._override_armed_at = time.monotonic()
-                    self._start_ready_waiter(sub, "submit")
+                if await sub.wait_ready(min(1.0, max(0.01, ready_deadline - time.monotonic()))):
+                    if self.turn_id in getattr(sub, "held_overflow", set()):
+                        self._fail_tracking(sub, "submit", MemoryError("held event buffer overflow"))
+                        return False, self._arm_error or "订阅基线建立失败。"
+                    # Snapshot has landed: arm the floor from the post-snapshot seq
+                    # (bound replies are exempt), then release the held events. A
+                    # disconnect during arm keeps the hold and retries to deadline.
+                    armed = await self._arm_and_release(sub, "submit")
+                    if armed is False:
+                        return False, self._arm_error or "订阅基线建立失败。"
+                    if armed is None:
+                        self.deadline_override = time.monotonic() + 900.0
+                        self._override_armed_at = time.monotonic()
+                        self._start_ready_waiter(sub, "submit")
+                    break
+                if self.turn_id in getattr(sub, "held_overflow", set()):
+                    self._fail_tracking(sub, "submit", MemoryError("held event buffer overflow"))
+                    return False, self._arm_error or "订阅基线建立失败。"
             else:
                 # Still down: keep the hold and the hard gate. Arm the floor on
                 # reconnect via the same deadline-bound waiter resume uses, so the
