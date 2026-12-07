@@ -120,3 +120,75 @@ Muse 侧可用的原生命令（见 SDK `executor.py`）：
 - **`wake_timeout_sec` 默认 `180` 秒**（v3.0.5 由 90 提到）：SDK 遇云端 502 的退避阶梯是 2/4/8/16/32/60 秒，走完一轮约 122 秒；90 秒会在 60 秒那档重试前就判超时，180 秒可覆盖完整一轮。注意该值必须写在 `defaults` 段，放在顶层会被忽略。
 - **`use_side_chat` 默认 `false`**：默认走 Muse 主对话，规避官方 `service.py` 在自定义 Side Chat 遇到后端 HTTP 400 时不自动重建的问题（仍可在 Telegram 内手动发 `/new` 切换 Side Chat）。
 - **标准 UUIDv5 `session_id`（v3.0.5 根治 `/new` HTTP 400）**：`make_session_id()` 改为生成确定性 RFC 4122 UUIDv5，满足 Muse 后端 UUID 校验，`/new` 触发后端返回 404 后由官方 `service.py` 自动创建全新 Side Chat。
+
+---
+
+## v3.1.2：ACK + 常驻订阅的应答通道
+
+v3.0.x 的 `send_and_wait(wait=N)` 把「发送」和「等回复」绑在一次 RPC 里：deadline 一到，SDK 会 `task.cancel()` 掉订阅任务，之后所有 delta 无人接收；服务端还有 `MAX_WAIT_S=600` 的硬上限，调大 `reply_timeout_sec` 会让消息直接发不出去。
+
+v3.1 起拆成两段：发送只等 ACK（约 1 秒），回复由网关自己持有的常驻 `subscribe_chat` 订阅持续接收。v3.1.2 补上了入站与恢复的边界。
+
+### 文件（必须放在同一目录）
+
+| 文件 | 作用 |
+| :--- | :--- |
+| `tg_muse_ondemand_gateway.py` | 入站轮询、唤醒、命令、附件、turns 台账 |
+| `muse_delivery.py` | `subscribe_chat` 长连接、`TurnView` 事件解析、SQLite 四表 |
+| `muse_turn_driver.py` | 单轮编排：submit → run → deliver → finalize → tail |
+
+### 新增配置（都有默认值）
+
+```json
+{
+  "turn_db": "/var/lib/tg-muse-gateway/turns.sqlite3",
+  "no_event_stale_sec": 900,
+  "turn_max_sec": 21600
+}
+```
+
+`telegram_api_base` 仅在本地故障注入时指向假 Bot API，生产不要改。
+
+### 升级步骤
+
+```bash
+sudo install -m 644 tg_muse_ondemand_gateway.py /opt/telegram-muse-bridge/gadget-gateway/
+sudo install -m 644 muse_delivery.py            /opt/telegram-muse-bridge/gadget-gateway/
+sudo install -m 644 muse_turn_driver.py         /opt/telegram-muse-bridge/gadget-gateway/
+sudo systemctl restart tg-muse-gateway
+sudo journalctl -u tg-muse-gateway -n 5 --no-pager   # 应看到 Gateway v3.1.2 starting
+```
+
+重启前建议确认没有在跑的 turn：
+
+```bash
+sudo python3 - <<'PY'
+import sqlite3
+c = sqlite3.connect('/var/lib/tg-muse-gateway/turns.sqlite3')
+print(c.execute("select turn_id,account,status from turns where status in ('submitting','submitted','resumed')").fetchall())
+PY
+```
+
+### 验收
+
+1. **表结构**：`turns` / `turn_events` / `delivered_messages` / `subscription_gaps` 四张表存在。
+2. **一轮对话**：发一条消息，`turn_events` 里应依次出现 `subscribed` → `seq_floor` → `acked` → `delivered` → `settled`。
+3. **长任务**：让 Muse 跑一个超过 5 分钟的任务，`settled` 应发生在正文投递之后，而不是 300 秒处。
+4. **重启恢复**：跑任务期间 `sudo systemctl restart tg-muse-gateway`，重启日志应出现 `resuming turn ...`；若订阅尚未回来，先记 `resume_waiting`，恢复后继续收事件。
+
+### 自动化测试
+
+```bash
+cd gadget-gateway
+python3 tests/test_turn_driver.py      # 13 项状态机
+python3 tests/test_gateway_offset.py   # 8 项水位/判重
+python3 tests/test_socket_io.py        # 4 项 socket（仅 Linux）
+python3 tests/inject_faults.py A B C D E   # 真实进程故障注入（仅 Linux）
+```
+
+### 已知边界
+
+- Muse 没有历史/回放接口，断订阅窗口内的正文补不回来，只能记 `subscription_gaps`。
+- **`create_turn()` 之后、ACK 之前崩溃**：无法安全重试（Muse 无幂等键，重发会把任务执行两遍）。重启后会通知用户「可能没送到，请重发」，不会静默丢弃。
+- `voice_entry.py` 仍走旧的 `send_and_wait(wait_sec=50)`，语音入口未纳入新通道。
+- 回滚：安装目录保留 `*.bak-*`，覆盖回去并重启即可。

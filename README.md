@@ -1,4 +1,4 @@
-# Telegram Muse Bridge Plus (v3.0.5)
+# Telegram Muse Bridge Plus (v3.1.2)
 
 > **English** | [简体中文](README_ZH.md) | [Gadget On-Demand Gateway Deploy](gadget-gateway/DEPLOY.md) | [Architecture & Ops Runbook](docs/ARCHITECTURE_AND_OPS.md)
 
@@ -12,7 +12,7 @@
 
 ## Two Deployment Modes (Choose What Fits You)
 
-| Capability | **Mode 1: In-VM Bridge (v2.1.0)** | **Mode 2: Gadget On-Demand Gateway (v3.0.5)** |
+| Capability | **Mode 1: In-VM Bridge (v2.1.0)** | **Mode 2: Gadget On-Demand Gateway (v3.1.2)** |
 | :--- | :--- | :--- |
 | **Extra hardware / VPS** | **None** (runs inside Meta Muse VM) | Linux VPS (e.g. Oracle A1 / GCP) + one-time BLE pairing via [muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk/tree/main/linux) |
 | **Overnight / idle responsiveness** | Limited by Muse cloud VM scale-to-zero | **True 24/7 instant wake-up** (Telegram gateway stays online; Muse wakes on demand) |
@@ -32,13 +32,21 @@ Send this message directly to your Meta Muse:
 Help me connect Telegram using https://github.com/z1010223zero-pixel/telegram-muse-bridge — follow AGENTS.md.
 ```
 
-### Mode 2: VPS On-Demand Gateway (`gadget-gateway/`, v3.0.5)
+### Mode 2: VPS On-Demand Gateway (`gadget-gateway/`, v3.1.2)
 
 1. Pair your Muse account(s) via [facebookincubator/muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk/tree/main/linux) and disable 24/7 autostart (`sudo systemctl disable --now musegadget@<account>.service`).
 2. Copy `gadget-gateway/config.template.json` to `/etc/tg-muse-gateway/config.json` (`0600`), fill `allowed_user_ids`, each account's `bot_token`, `socket_path` (`/run/musegadget-<account>/musegadget.sock`), and `systemd_unit` (`musegadget@<account>.service`).
 3. Install `gadget-gateway/tg-muse-gateway.service.template` as `/etc/systemd/system/tg-muse-gateway.service` and start it. Full Chinese deployment & 4-step verification guide: [`gadget-gateway/DEPLOY.md`](gadget-gateway/DEPLOY.md).
 
 ---
+
+## What's New in v3.1.2
+
+- **Acknowledgement-based reply channel (v3.1.0)**: the gateway no longer blocks on `send_and_wait`. Sending only waits for the Muse ACK, replies arrive over a long-lived `subscribe_chat` stream owned by the gateway, so the SDK's 300/600 second deadline no longer truncates long answers.
+- **SQLite turn ledger + restart recovery (v3.1.0+)**: four tables (`turns`, `turn_events`, `delivered_messages`, `subscription_gaps`) record every turn. After a `kill -9`, `submitted` turns are re-attached, undelivered bodies are re-sent, and delivered messages are de-duplicated by Muse message id.
+- **At-least-once inbound (v3.1.2)**: the Telegram offset is persisted only after a turn is durably created. A crash mid-handling now causes redelivery, and `turn_by_user_msg()` prevents the same update from being executed twice. A crash between `create_turn()` and the Muse ACK cannot be retried safely (Muse has no idempotency key), so the gateway tells the user to resend instead of silently dropping it.
+- **Recovery gate (v3.1.2)**: a turn restored after a restart is not allowed to settle while its subscription is still down (`_resume_pending`), and a live turn gets a 30 s grace on disconnect. Without this, a resumed turn was declared "finished, no text" within seconds.
+- **Failure-injection harness (`gadget-gateway/tests/inject_faults.py`)**: runs the real gateway against a fake Bot API and a fake musegadget socket to reproduce the five failure modes (crash before commit, send failure, 60 s subscription outage, ACK-only, terminal-then-late-body).
 
 ## What's New in v3.0.5
 
@@ -60,6 +68,10 @@ Help me connect Telegram using https://github.com/z1010223zero-pixel/telegram-mu
 ├── docs/ARCHITECTURE_AND_OPS.md               # Architecture, deployment, recovery & rollback runbook
 ├── gadget-gateway/                            # Mode 2 (v3.0.5): VPS On-Demand Gateway for Muse Gadget SDK
 │   ├── tg_muse_ondemand_gateway.py            # Multi-account 24/7 Telegram listener + on-demand wake/sleep
+│   ├── muse_delivery.py                       # Long-lived chat subscription, TurnView, SQLite turn ledger
+│   ├── muse_turn_driver.py                    # Single-turn orchestration: submit → run → deliver → tail
+│   ├── tests/                                 # State-machine, socket and fault-injection suites
+│   ├── ARCHITECTURE.md                        # v3.1 reply channel, state machine and recovery matrix
 │   ├── config.template.json                   # Clean template (musegadget@<account>.service + full .sock path)
 │   ├── tg-muse-gateway.service.template       # systemd unit template
 │   └── DEPLOY.md                              # Single/multi-host deployment & 4-step verification runbook
