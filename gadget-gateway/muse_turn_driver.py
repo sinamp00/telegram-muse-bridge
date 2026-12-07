@@ -94,6 +94,7 @@ class TurnDriver:
         self._tail_task: asyncio.Task | None = None
         self._sub = None
         self._resume_pending = False
+        self._prev_conn_ok = True
         self._delivered: set[str] = set()
         self._first_published = False
         self._last_status_edit = 0.0
@@ -235,6 +236,10 @@ class TurnDriver:
             self.view.seen_message_ids.add(mid)
             if self.store.was_delivered(self.account, mid):
                 self._delivered.add(mid)
+            else:
+                sent = int(saved.get("sent_chars") or 0)
+                if sent > 0:
+                    self._partial_sent[mid] = (saved.get("text") or "")[:sent]
         if row.get("task_id"):
             self.view.task_id = row["task_id"]
         # A resumed view has no activity clock. Without this reset the quiet
@@ -302,6 +307,14 @@ class TurnDriver:
                 self.view.changed.clear()
 
                 now = time.monotonic()
+                # Reconnect transition: the pre-disconnect activity clock is
+                # stale, so restart the quiet window. Otherwise a reply that
+                # arrives a few seconds after reconnect is mistaken for silence
+                # and the turn settles "finished, no text" at the reconnect edge.
+                conn_ok = self._subscription_ok()
+                if conn_ok and not self._prev_conn_ok:
+                    self.view.last_activity = now
+                self._prev_conn_ok = conn_ok
                 await self._deliver_ready()
 
                 if self.view.last_activity != last_activity:
@@ -502,6 +515,7 @@ class TurnDriver:
                                 self.account, message_id, exc)
                     continue
                 self._partial_sent[message_id] = text
+                self.store.note_partial_sent(self.account, message_id, len(text))
                 self._first_published = True
                 self.store.update(self.turn_id, reply_text=self.view.joined_text()[:60000])
                 self.store.event(

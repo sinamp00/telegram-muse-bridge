@@ -186,11 +186,18 @@ class InboundDedupTest(unittest.TestCase):
             self.assertIsNotNone(g.store.turn_by_user_msg("baba", 1, 777))
 
     def test_callback_verdict_recorded_once(self) -> None:
-        """P0-9: a redelivered approval tap must not submit twice."""
+        """P0-2 outbox: a verdict needs delivery until it actually reaches Muse;
+        only then is a redelivered tap skipped. A crash mid-submit stays pending."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             g = make_gateway(tmp)
             self.assertTrue(g.store.note_callback("baba", "cq-1", "ap-1", "approve"))
+            # recorded but not yet submitted -> still needs delivery (re-attempt)
+            self.assertTrue(g.store.note_callback("baba", "cq-1", "ap-1", "approve"))
+            self.assertEqual(len(g.store.pending_callbacks()), 1)
+            g.store.mark_callback_submitted("baba", "cq-1")
+            # now a redelivered tap is skipped, never approves twice
             self.assertFalse(g.store.note_callback("baba", "cq-1", "ap-1", "approve"))
+            self.assertEqual(g.store.pending_callbacks(), [])
 
 
 class ReplyPersistenceTest(unittest.TestCase):
@@ -214,17 +221,62 @@ class ReplyPersistenceTest(unittest.TestCase):
             store.close()
 
     def test_partial_reply_not_marked_delivered(self) -> None:
+        """P0-6: a partial is recoverable by the sweep (unsent suffix) but is never
+        recorded as delivered until done; once its suffix is sent it leaves the sweep."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             store = TaskStore(str(Path(tmp) / "t.sqlite3"))
             turn_id = store.create_turn(
                 account="t", session_id=None, session_key="1",
                 chat_id=1, thread_id=None, user_tg_msg_id=1,
             )
-            store.save_reply("t", turn_id, Reply("m-1", "半截", "", False, True))
+            store.save_reply("t", turn_id, Reply("m-1", "半截正文", "", False, True))
             store.update(turn_id, status="finished")
-            # not done -> excluded from the redelivery sweep
+            # not done, nothing sent yet -> sweep still offers it (no silent loss)
+            rows = store.undelivered_replies()
+            self.assertEqual([r["muse_msg_id"] for r in rows], ["m-1"])
+            self.assertFalse(store.was_delivered("t", "m-1"))
+            # leading chars sent -> only the unsent suffix remains; full length clears it
+            store.note_partial_sent("t", "m-1", 2)
+            self.assertEqual(store.undelivered_replies()[0]["sent_chars"], 2)
+            store.note_partial_sent("t", "m-1", len("半截正文"))
             self.assertEqual(store.undelivered_replies(), [])
+            self.assertFalse(store.was_delivered("t", "m-1"))
             store.close()
+
+    def test_confirm_after_exception_does_not_pin_watermark(self) -> None:
+        """P0-1: an update already confirmed must never re-enter retry and pin the
+        watermark forever (Telegram will not redeliver it)."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            g = make_gateway(tmp)
+            rt = make_rt("baba")
+            g._inflight_updates.setdefault("baba", set()).add(5)
+            g._confirm_update("baba", 5)  # offset advances past 5
+            self.assertEqual(g._confirmed.get("baba"), 5)
+
+            async def boom():
+                raise RuntimeError("post-confirm turn failure")
+
+            asyncio.run(g._guard_update(rt, 5, {"message": {}}, boom()))
+            self.assertNotIn(5, g._retry_updates.get("baba", {}))
+            # a later confirm still advances; the stale id cannot pin it
+            g._inflight_updates.setdefault("baba", set()).add(6)
+            g._confirm_update("baba", 6)
+            self.assertEqual(g._confirmed.get("baba"), 6)
+
+    def test_failure_count_is_per_account(self) -> None:
+        """P1-2: the same upd_id on two accounts must not share a failure count."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            g = make_gateway(tmp)
+            rt_a = make_rt("a")
+            rt_b = make_rt("b")
+
+            async def boom():
+                raise RuntimeError("x")
+
+            asyncio.run(g._guard_update(rt_a, 9, {"message": {}}, boom()))
+            asyncio.run(g._guard_update(rt_b, 9, {"message": {}}, boom()))
+            self.assertEqual(g._update_failures.get(("a", 9)), 1)
+            self.assertEqual(g._update_failures.get(("b", 9)), 1)
 
 
 if __name__ == "__main__":

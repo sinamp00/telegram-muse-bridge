@@ -65,6 +65,8 @@ class FakeSub:
                 continue
             if self.store is not None:
                 for item in view.feed(event):
+                    if item[0] == "task" and len(item) >= 3 and isinstance(item[2], str):
+                        self.store.update(turn_id, task_id=item[2])
                     self.store.event(turn_id, item[0], item[1:])
             else:
                 view.feed(event)
@@ -529,6 +531,49 @@ async def case_disconnected_hard_gate() -> None:
     print("  disconnect is a hard gate against settling ........ OK")
 
 
+async def case_bound_reply_exempt_from_floor() -> None:
+    """P0-3: a reply bound to our own user message survives even a high/unknown
+    seq floor, while an unbound stale status is still filtered."""
+    store, _ = make_store()
+    view = TurnView(None)
+    view.acknowledge({"message_id": "u-1"})
+    view.seq_floor = 100
+    view.row_floor = 100
+    view.floor_until = time.monotonic() + 120.0
+    view.seq_start_until = time.monotonic() + 120.0
+    # bound reply at a low seq must NOT be dropped by the floor
+    view.feed(ev("delta.message_done",
+                 {"message_id": "m-1", "display_text": "本轮正文",
+                  "reply_to_message_id": "u-1"}, seq=5))
+    assert view.replies.get("m-1") is not None, "bound reply wrongly filtered by floor"
+    # unbound stale terminal at a low seq is still filtered
+    before = view.task_finished
+    view.feed(ev("task.status", {"status": "completed", "task_id": "t-old"}, seq=6))
+    assert view.task_finished == before, "unbound stale status leaked through floor"
+    store.close()
+    print("  bound reply exempt from seq floor ................. OK")
+
+
+async def case_running_task_id_persisted() -> None:
+    """P0-4: a running task id is emitted/persisted, so resume can reject a stale
+    snapshot terminal belonging to another task."""
+    store, _ = make_store()
+    sub = FakeSub(store)
+    view = TurnView(None)
+    view.acknowledge({"message_id": "u-1"})
+    turn_id = new_turn(store)
+    sub.attach(turn_id, view)
+    sub.feed(ev("task.status", {"status": "running", "task_id": "t-run"}))
+    assert view.task_id == "t-run", "running task id not captured"
+    row = store.get(turn_id) or {}
+    assert row.get("task_id") == "t-run", "running task id not persisted"
+    # a neighbouring task's terminal must now be rejected
+    sub.feed(ev("task.status", {"status": "completed", "task_id": "t-other"}))
+    assert view.task_finished is False, "foreign terminal accepted after running id known"
+    store.close()
+    print("  running task id persisted, foreign terminal rejected OK")
+
+
 async def main() -> int:
     print("turn driver checks")
     await case_quick_answer()
@@ -547,6 +592,8 @@ async def main() -> int:
     await case_parentless_status_owner_only()
     await case_resume_floor_keeps_held_bound()
     await case_disconnected_hard_gate()
+    await case_bound_reply_exempt_from_floor()
+    await case_running_task_id_persisted()
     print("all checks passed")
     return 0
 
