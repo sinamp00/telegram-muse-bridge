@@ -176,6 +176,22 @@ class ApprovalSweepTest(unittest.IsolatedAsyncioTestCase):
         self.g.store.advance_callback("bot", "tap", finished_claim=old["claim"])
         self.assertEqual(self.row()["claim"], new["claim"])
 
+    async def test_duplicate_note_delivered_rolls_back_before_claim_write(self):
+        self.seed()
+        claim = self.g.store.advance_callback("bot", "tap")
+        self.assertTrue(self.g.store.note_delivered("bot", "m-dup", "turn-dup"))
+        self.assertFalse(self.g.store.note_delivered("bot", "m-dup", "turn-dup"))
+        # Would raise "cannot start a transaction within a transaction" if the
+        # duplicate insert left an implicit transaction open.
+        turn = self.g.store.create_turn(
+            account="bot", chat_id=7, session_id=None, session_key="7",
+            thread_id=9, user_tg_msg_id=claim["dedup_id"],
+            callback_claim=("tap", claim["claim"]),
+        )
+        self.assertEqual(self.g.store.get(turn)["user_tg_msg_id"], claim["dedup_id"])
+        self.g.store.advance_callback("bot", "tap", finished_claim=claim["claim"])
+        self.assertEqual(self.row()["claim"], None)
+
     async def test_overlapping_sweeps_and_foreground_tap_have_one_dispatch(self):
         self.seed()
         gate = asyncio.Event()
@@ -273,6 +289,34 @@ class ApprovalSweepTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.row()["submitted"], 2)
         self.assertEqual(self.g.store.count_open("bot"), 0)
         self.tg.send_message.assert_awaited_once()
+
+    async def test_claim_renewal_runs_while_redelivery_blocks_past_lease(self):
+        self.seed()
+        claim = self.g.store.advance_callback("bot", "tap")
+        self.g._callback_claims["bot", "tap"] = claim["claim"]
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_redelivery():
+            entered.set()
+            await release.wait()
+
+        with patch.object(gw, "CALLBACK_CLAIM_RENEW_SEC", 0.01):
+            blocker = asyncio.create_task(slow_redelivery())
+            renewal = asyncio.create_task(self.g._callback_claim_renewal_loop())
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                self.now += ledger.CALLBACK_CLAIM_LEASE + 1
+                await asyncio.sleep(0.05)  # renewal tick while redelivery is blocked
+                other = ledger.TaskStore(self.cfg.turn_db)
+                try:
+                    self.assertIsNone(other.advance_callback("bot", "tap"))
+                finally:
+                    other.close()
+                self.assertEqual(self.row()["claim"], claim["claim"])
+            finally:
+                release.set()
+                self.g.stop_event.set()
+                await asyncio.gather(blocker, renewal)
 
     async def test_startup_snapshot_cannot_overwrite_new_ack(self):
         turn = self.seed_turn("pending", "pending", "submitting")

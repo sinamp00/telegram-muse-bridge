@@ -163,8 +163,11 @@ class TurnDriver:
 
         if pre_ready:
             # Let the subscription's opening state snapshot land, then treat
-            # everything up to this seq as belonging to earlier turns.
-            if not await self._arm_and_release(sub, "submit", before_send=True):
+            # everything up to this seq as belonging to earlier turns. A
+            # disconnect during arm is retryable: do not send until a real
+            # baseline has been established, and do not turn it into rejection.
+            deadline = time.monotonic() + 900.0
+            if await self._wait_for_arm(sub, "submit", deadline, before_send=True) is not True:
                 return False, self._arm_error or "订阅基线建立失败，消息未发送。"
         # If not ready, keep the hold: releasing now would leave seq_floor=0
         # (fail-open) and let the reconnect snapshot be claimed as this turn.
@@ -215,10 +218,15 @@ class TurnDriver:
         if not pre_ready:
             if await sub.wait_ready(10.0):
                 # Snapshot has landed: arm the floor from the post-snapshot seq
-                # (bound replies are exempt), then release the held events. An
-                # arm failure must not release un-armed: detach + mark unknown.
-                if not await self._arm_and_release(sub, "submit"):
+                # (bound replies are exempt), then release the held events. A
+                # disconnect during arm keeps the hold and retries to deadline.
+                armed = await self._arm_and_release(sub, "submit")
+                if armed is False:
                     return False, self._arm_error or "订阅基线建立失败。"
+                if armed is None:
+                    self.deadline_override = time.monotonic() + 900.0
+                    self._override_armed_at = time.monotonic()
+                    self._start_ready_waiter(sub, "submit")
             else:
                 # Still down: keep the hold and the hard gate. Arm the floor on
                 # reconnect via the same deadline-bound waiter resume uses, so the
@@ -246,10 +254,7 @@ class TurnDriver:
         self.view.seq_start = max(self.view.seq_start, live_seq)
         self.view.row_start = max(self.view.row_start, row_seq)
         self.view.seq_start_until = time.monotonic() + 1800.0
-        self.store.event(
-            self.turn_id, "seq_floor",
-            {"seq": live_seq, "row_seq": row_seq, "phase": what},
-        )
+        self._arm_event("seq_floor", {"seq": live_seq, "row_seq": row_seq, "phase": what})
 
     async def resume(self) -> None:
         """Reattach to an open turn after a gateway restart and keep tracking it.
@@ -298,7 +303,11 @@ class TurnDriver:
         sub.hold(self.turn_id)
         sub.attach(self.turn_id, self.view)
         if sub.connected:
-            await self._arm_and_release(sub, "resume")
+            armed = await self._arm_and_release(sub, "resume")
+            if armed is None:
+                self.deadline_override = time.monotonic() + 900.0
+                self._override_armed_at = time.monotonic()
+                self._start_ready_waiter(sub, "resume")
             return
         self._arm_event("resume_waiting", {})
         self._start_ready_waiter(sub, "resume")
@@ -331,12 +340,20 @@ class TurnDriver:
                 self._detach_subscription(sub)  # discards held events, never feeds them
             self.view.changed.set()
 
-    async def _arm_and_release(self, sub, phase: str, *, before_send: bool = False) -> bool:
+    async def _arm_and_release(self, sub, phase: str, *, before_send: bool = False) -> bool | None:
+        """True=released, False=fail-closed, None=disconnected, keep waiting."""
         try:
+            if self.turn_id in getattr(sub, "held_overflow", set()):
+                raise MemoryError("held event buffer overflow")
             await self._arm_floor(sub, phase)
+            # Overflow may have happened during the 0.4 s snapshot grace.
+            if self.turn_id in getattr(sub, "held_overflow", set()):
+                raise MemoryError("held event buffer overflow")
             # Readiness may have been lost during the snapshot grace period.
+            # This is recoverable; other arm errors remain fail-closed.
             if not sub.connected:
-                raise ConnectionError("disconnected while arming the baseline")
+                self._arm_event("arm_disconnected_retry", {"phase": phase})
+                return None
             if not before_send:
                 self.view.last_activity = time.monotonic()
             sub.release(self.turn_id)
@@ -349,15 +366,38 @@ class TurnDriver:
             self._fail_tracking(sub, phase, exc, before_send=before_send)
             return False
 
-    def _start_ready_waiter(self, sub, phase: str) -> None:
+    async def _wait_for_arm(self, sub, phase: str, deadline: float, *,
+                            before_send: bool = False) -> bool | None:
+        """Wait for a usable connection, treating an arm-window drop as retryable."""
+        while time.monotonic() < deadline:
+            try:
+                if not await sub.wait_ready(min(30.0, max(0.01, deadline - time.monotonic()))):
+                    continue
+                armed = await self._arm_and_release(sub, phase, before_send=before_send)
+                if armed is not None:
+                    return armed
+            except asyncio.CancelledError:
+                self._detach_subscription(sub)
+                raise
+            except Exception as exc:
+                self._fail_tracking(sub, phase, exc, before_send=before_send)
+                return False
+        self._fail_tracking(sub, "deadline", TimeoutError("turn expired before ready"),
+                            before_send=before_send)
+        return False
+
+    def _start_ready_waiter(self, sub, phase: str, *, before_send: bool = False) -> None:
         self._resume_pending = True
         # Bound the waiter itself too: the gateway may shut down or fail between
         # submit/resume and run(), in which case no run loop owns the cleanup.
         deadline = (self.deadline_override if self.deadline_override is not None
                     else time.monotonic() + self.turn_max_sec)
-        self._ready_task = asyncio.create_task(self._release_when_ready(sub, phase, deadline))
+        self._ready_task = asyncio.create_task(
+            self._release_when_ready(sub, phase, deadline, before_send=before_send)
+        )
 
-    async def _release_when_ready(self, sub, phase: str, deadline: float) -> None:
+    async def _release_when_ready(self, sub, phase: str, deadline: float, *,
+                                  before_send: bool = False) -> None:
         """Wait past the warning threshold, but never past the turn deadline."""
         warning_at = time.monotonic() + self.resume_ready_max_sec
         warned = False
@@ -365,7 +405,8 @@ class TurnDriver:
             while self._resume_pending:
                 now = time.monotonic()
                 if now >= deadline:
-                    self._fail_tracking(sub, "deadline", TimeoutError("turn expired before ready"))
+                    self._fail_tracking(sub, "deadline", TimeoutError("turn expired before ready"),
+                                        before_send=before_send)
                     return
                 remaining = warning_at - now
                 if not warned and remaining <= 0:
@@ -373,10 +414,11 @@ class TurnDriver:
                     warned = True
                 wait = min(30.0, deadline - now)
                 if await sub.wait_ready(wait if warned else min(wait, remaining)):
-                    await self._arm_and_release(sub, phase)
-                    return
+                    armed = await self._arm_and_release(sub, phase, before_send=before_send)
+                    if armed is not None:
+                        return
         except Exception as exc:
-            self._fail_tracking(sub, phase, exc)
+            self._fail_tracking(sub, phase, exc, before_send=before_send)
 
     async def _stop_ready_waiter(self) -> None:
         task, self._ready_task = self._ready_task, None

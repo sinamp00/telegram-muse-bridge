@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""On-demand multi-account Telegram gateway for Meta Muse Gadget SDK (v3.1.8).
+"""On-demand multi-account Telegram gateway for Meta Muse Gadget SDK (v3.1.9).
 
 Part of telegram-muse-bridge (Dual-Mode Architecture: In-VM Bridge + Gadget Gateway).
 
@@ -68,6 +68,7 @@ DEFAULT_AMBIENT_MAX = 30
 DEFAULT_AMBIENT_WINDOW_SECS = 86400
 DEFAULT_WAKE_TIMEOUT_SEC = 600  # Muse cloud VM cold start takes 2-10 minutes after suspension
 WAKE_PROGRESS_SEC = 30.0        # how often the wake notice is refreshed while waiting
+CALLBACK_CLAIM_RENEW_SEC = 60.0  # independent of slow Telegram redelivery batches
 
 
 def _ensure_dynamic_credentials_shim() -> None:
@@ -1404,7 +1405,7 @@ class Gateway:
 
         if base_cmd in ("/start", "/help"):
             help_text = (
-                f"Muse 按需唤醒网关 v3.1.8 · 账号 {rt.cfg.name}\n\n"
+                f"Muse 按需唤醒网关 v3.1.9 · 账号 {rt.cfg.name}\n\n"
                 "直接发文字、图片或文件（≤20 MiB）即可自动唤醒 Muse 并对话，空闲后自动断连休眠。\n云 VM 休眠后首次唤醒需 2–10 分钟（冷启动），等待期间我会持续更新进度。\n"
                 "文件会下载到本机 inbox，并把绝对路径交给 Muse 用 file.read / system.run 读取。\n"
                 "可用命令（不会唤醒 Muse）：\n"
@@ -2255,6 +2256,20 @@ class Gateway:
         notices = self.store.pending_callback_notices(accounts=by_name)
         await asyncio.gather(*(notify(row) for row in notices))
 
+    async def _callback_claim_renewal_loop(self) -> None:
+        """Renew live callback leases even while redelivery blocks for minutes."""
+        while not self.stop_event.is_set():
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=CALLBACK_CLAIM_RENEW_SEC)
+                break
+            except asyncio.TimeoutError:
+                pass
+            try:
+                # Snapshot: a handler may finish and remove its claim concurrently.
+                self.store.renew_callback_claims(dict(self._callback_claims))
+            except Exception:
+                log.warning("periodic callback claim renewal failed", exc_info=True)
+
     async def _redelivery_loop(self) -> None:
         while not self.stop_event.is_set():
             try:
@@ -2288,7 +2303,7 @@ class Gateway:
             log.exception("[%s] resumed turn %s failed", rt.cfg.name, driver.turn_id[:8])
     async def run(self) -> None:
         log.info(
-            "Gateway v3.1.8 starting (HTML renderer: %s, fence splitter: %s)",
+            "Gateway v3.1.9 starting (HTML renderer: %s, fence splitter: %s)",
             "enabled" if _MD_TO_HTML is not None else "fallback-plain",
             "enabled" if _FENCE_SPLIT_TEXT is not None else "fallback-basic",
         )
@@ -2328,6 +2343,7 @@ class Gateway:
         tasks = [asyncio.create_task(self._resume_open_turns())]
         tasks.extend(asyncio.create_task(self._poll_account(rt)) for rt in self.runtimes)
         tasks.append(asyncio.create_task(self._idle_watchdog()))
+        tasks.append(asyncio.create_task(self._callback_claim_renewal_loop()))
         tasks.append(asyncio.create_task(self._redelivery_loop()))
 
         # 本机语音入口：voicepilot-turns -> 本 Unix Socket -> 多吉咖啡/duoji
@@ -2362,7 +2378,7 @@ class Gateway:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="On-demand Telegram gateway for Meta Muse Gadget SDK (v3.1.8)")
+    parser = argparse.ArgumentParser(description="On-demand Telegram gateway for Meta Muse Gadget SDK (v3.1.9)")
     parser.add_argument("--config", required=True, help="Path to JSON config file")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
     args = parser.parse_args()

@@ -32,7 +32,9 @@ class FakeSub:
         self.views: dict[str, TurnView] = {}
         self.store = store
         self.last_seq = 0
+        self.last_row_seq = 0
         self.held: dict[str, list[dict]] = {}
+        self.held_overflow: set[str] = set()
         self.connected = True
 
     def attach(self, turn_id: str, view: TurnView) -> None:
@@ -619,7 +621,7 @@ async def case_submit_not_ready_then_ready() -> None:
 
 
 async def case_floor_failures_are_closed() -> None:
-    """All four entry points discard the held snapshot, even if audit also fails."""
+    """Real arm errors fail closed at all four entry points (audit is separate)."""
     for path in ("pre_send", "post_ack", "resume_connected", "resume_waiter"):
         store, _ = make_store()
         try:
@@ -629,13 +631,9 @@ async def case_floor_failures_are_closed() -> None:
             driver = build(store, hub, view, notifier, turn)
             if path.startswith("resume"):
                 store.update(turn, status="submitted", submit_state="acked", muse_user_msg_ids="u-1")
-            events = store.event
-            def fail_floor(tid, kind, *a):
-                if kind in ("seq_floor", "arm_floor_failed"):
-                    raise OSError("audit unavailable")
-                return events(tid, kind, *a)
 
-            with patch.object(drv.log, "warning") as log_warning, patch.object(store, "event", side_effect=fail_floor), \
+            with patch.object(driver, "_arm_floor", new_callable=AsyncMock,
+                              side_effect=OSError("arm unavailable")), \
                  patch.object(drv, "send_without_wait", new_callable=AsyncMock,
                               return_value=await fake_send_ok()) as send, \
                  patch.object(hub.sub, "release", wraps=hub.sub.release) as release:
@@ -649,7 +647,6 @@ async def case_floor_failures_are_closed() -> None:
                     assert not ok and error
                 assert send.await_count == int(path == "post_ack"), (path, send.await_count)
                 release.assert_not_called()
-                log_warning.assert_called()
             assert turn not in hub.sub.held and turn not in hub.sub.views, path
             row = store.get(turn)
             expected = ("failed", "rejected") if path == "pre_send" else ("unknown", "unknown")
@@ -658,6 +655,93 @@ async def case_floor_failures_are_closed() -> None:
         finally:
             store.close()
     print("  floor errors at all four entry points fail closed .. OK")
+
+
+async def case_seq_floor_audit_is_best_effort() -> None:
+    store, _ = make_store()
+    try:
+        hub, notifier = FakeHub(store), FakeNotifier()
+        view, turn = TurnView(None), new_turn(store)
+        driver = build(store, hub, view, notifier, turn)
+        events = store.event
+        def fail_audit(tid, kind, *args):
+            if kind == "seq_floor":
+                raise OSError("audit unavailable")
+            return events(tid, kind, *args)
+        with patch.object(store, "event", side_effect=fail_audit), \
+             patch.object(drv, "send_without_wait", new_callable=AsyncMock,
+                          return_value=await fake_send_ok()), \
+             patch.object(drv.log, "warning") as warning:
+            ok, error = await driver.submit("test")
+            assert ok, error
+            assert warning.called
+        hub.sub.feed(ev("delta.message_done",
+                        {"message_id": "m-1", "display_text": "ok",
+                         "reply_to_message_id": "u-1"}, seq=5))
+        assert view.replies["m-1"].text == "ok"
+    finally:
+        store.close()
+    print("  seq_floor audit failure is best effort ............ OK")
+
+
+async def case_disconnect_during_arm_retries() -> None:
+    store, _ = make_store()
+    try:
+        hub, notifier = FakeHub(store), FakeNotifier()
+        view, turn = TurnView(None), new_turn(store)
+        driver = build(store, hub, view, notifier, turn)
+        original = driver._arm_floor
+        calls = 0
+        async def drop_first(sub, phase, baseline=None):
+            nonlocal calls
+            await original(sub, phase, baseline)
+            calls += 1
+            if calls == 1:
+                hub.sub.connected = False
+                asyncio.get_running_loop().call_later(0.02, setattr, hub.sub, "connected", True)
+        with patch.object(driver, "_arm_floor", side_effect=drop_first), \
+             patch.object(drv, "send_without_wait", new_callable=AsyncMock,
+                          return_value=await fake_send_ok()) as send:
+            ok, error = await driver.submit("test")
+            assert ok, error
+            assert calls >= 2 and send.await_count == 1
+        row = store.get(turn)
+        assert (row["status"], row["submit_state"]) == ("submitted", "acked"), row
+        hub.sub.feed(ev("delta.message_done",
+                        {"message_id": "m-1", "display_text": "after reconnect",
+                         "reply_to_message_id": "u-1"}, seq=9))
+        assert view.replies["m-1"].text == "after reconnect"
+    finally:
+        store.close()
+    print("  disconnect during arm reconnects before release ... OK")
+
+
+async def case_held_overflow_fails_closed() -> None:
+    for timing in ("before_arm", "during_arm"):
+        store, _ = make_store()
+        try:
+            hub, notifier = FakeHub(store), FakeNotifier()
+            view, turn = TurnView(None), new_turn(store)
+            driver = build(store, hub, view, notifier, turn)
+            original = driver._arm_floor
+            async def overflow_during(sub, phase, baseline=None):
+                await original(sub, phase, baseline)
+                hub.sub.held_overflow.add(turn)
+            if timing == "before_arm":
+                hub.sub.held_overflow.add(turn)
+            with patch.object(driver, "_arm_floor", side_effect=overflow_during), \
+                 patch.object(drv, "send_without_wait", new_callable=AsyncMock) as send, \
+                 patch.object(hub.sub, "release", wraps=hub.sub.release) as release:
+                ok, error = await driver.submit("test")
+                assert not ok and error, timing
+                send.assert_not_awaited()
+                release.assert_not_called()
+            row = store.get(turn)
+            assert (row["status"], row["submit_state"]) == ("failed", "rejected"), (timing, row)
+            assert turn not in hub.sub.held and turn not in hub.sub.views
+        finally:
+            store.close()
+    print("  held overflow before/during arm fails closed .... OK")
 
 
 async def case_submit_waiter_late_reconnect() -> None:
@@ -860,6 +944,9 @@ async def main() -> int:
     await case_running_task_id_persisted()
     await case_submit_not_ready_then_ready()
     await case_floor_failures_are_closed()
+    await case_seq_floor_audit_is_best_effort()
+    await case_disconnect_during_arm_retries()
+    await case_held_overflow_fails_closed()
     await case_submit_waiter_late_reconnect()
     await case_held_deadline_detaches()
     await case_ledger_offline_releases_owner()

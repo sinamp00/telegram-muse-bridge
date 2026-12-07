@@ -468,6 +468,10 @@ CALLBACK_MAX_ATTEMPTS = 4  # initial dispatch plus at most three retries
 CALLBACK_RETRY_BASE = 300
 CALLBACK_CLAIM_LEASE = 1800  # spans a normal cold wake; stale writers are fenced
 CALLBACK_NOTICE_LEASE = 300
+# A held turn is waiting for its seq floor. Bound both dimensions: one 4 MiB
+# NDJSON event must not allow an unbounded snapshot/flood to exhaust the host.
+MAX_HELD_EVENTS_PER_TURN = 2048
+MAX_HELD_BYTES_PER_TURN = 16 * 1024 * 1024
 
 
 def approval_dedup_id(callback_query_id: str, attempt: int) -> int:
@@ -631,6 +635,10 @@ class TaskStore:
                 self._db.commit()
                 return True
             except sqlite3.IntegrityError:
+                # A duplicate insert leaves the connection inside an implicit
+                # transaction. Roll it back before any later BEGIN IMMEDIATE
+                # (callback advance / claimed create_turn) on this connection.
+                self._db.rollback()
                 return False
 
     def forget_delivery(self, account: str, muse_msg_id: str) -> None:
@@ -1109,6 +1117,8 @@ class ChatSubscription:
         self.last_seq = 0
         self.last_row_seq = 0
         self._held: dict[str, list[dict]] = {}
+        self._held_bytes: dict[str, int] = {}
+        self.held_overflow: set[str] = set()
 
     # -- lifecycle ----------------------------------------------------------
     def start(self) -> None:
@@ -1129,6 +1139,8 @@ class ChatSubscription:
     def detach(self, turn_id: str) -> None:
         self.views.pop(turn_id, None)
         self._held.pop(turn_id, None)
+        self._held_bytes.pop(turn_id, None)
+        self.held_overflow.discard(turn_id)
         self._assign_unbound_owner()
 
     def _assign_unbound_owner(self) -> None:
@@ -1233,10 +1245,27 @@ class ChatSubscription:
 
     def _dispatch(self, event: dict) -> None:
         for turn_id, view in list(self.views.items()):
+            if turn_id in self.held_overflow:
+                # The driver has not reached its next poll yet. Stop buffering
+                # and avoid an unbounded log flood while fail-closed runs.
+                continue
             if turn_id in self._held:
                 # The turn is still arming its seq baseline; replay after that
                 # so the opening state snapshot cannot be mistaken for news.
-                self._held[turn_id].append(event)
+                held = self._held[turn_id]
+                size = len(json.dumps(event, ensure_ascii=False).encode("utf-8"))
+                if (len(held) >= MAX_HELD_EVENTS_PER_TURN or
+                        self._held_bytes.get(turn_id, 0) + size > MAX_HELD_BYTES_PER_TURN):
+                    # Never silently drop a bound reply: mark overflow, discard
+                    # the buffer to cap memory, and let the driver fail closed.
+                    self.held_overflow.add(turn_id)
+                    held.clear()
+                    self._held_bytes[turn_id] = 0
+                    log.error("[%s] held event buffer overflow for turn %s; "
+                              "tracking will fail closed", self.account, turn_id)
+                else:
+                    held.append(event)
+                    self._held_bytes[turn_id] = self._held_bytes.get(turn_id, 0) + size
                 continue
             self._feed_view(turn_id, view, event)
         if self.on_event is not None:
@@ -1276,9 +1305,12 @@ class ChatSubscription:
     def hold(self, turn_id: str) -> None:
         """Buffer events for a turn until its seq baseline is armed."""
         self._held.setdefault(turn_id, [])
+        self._held_bytes[turn_id] = 0
+        self.held_overflow.discard(turn_id)
 
     def release(self, turn_id: str) -> None:
         events = self._held.pop(turn_id, [])
+        self._held_bytes.pop(turn_id, None)
         view = self.views.get(turn_id)
         if view is None:
             return
