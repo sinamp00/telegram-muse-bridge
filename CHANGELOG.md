@@ -1,5 +1,21 @@
 # Telegram Muse Bridge Plus
 
+## Unreleased
+
+### English
+
+- **Faster Telegram I/O (keep-alive connection pool)**: `TelegramClient` reuses persistent HTTP(S) connections instead of a new TCP + TLS handshake per Bot API call, which removes typically 100–500 ms from every `sendMessage`, streaming edit, upload and long poll. Only connections whose previous response was fully read are reused. A request on a server-closed idle socket is retried once on a fresh one, and `HTTPS_PROXY` tunnels and the no-redirect policy are preserved.
+- **Faster wake detection**: readiness probe polls every 0.2 s for the first 20 s after starting the unit (was 1 s).
+- **`/ping` command**: Telegram API and Muse socket latency, mode and gateway uptime. It never wakes Muse.
+- **Setup wizard**: `scripts/setup.py --keep-awake` writes always-on mode into the generated config.
+
+### 中文
+
+- **Telegram 连接复用（keep-alive 连接池）**：每次 Bot API 调用不再重新建立 TCP + TLS 连接，流式编辑、发送与长轮询明显更快；仅复用已完整读取响应的连接，服务端关闭的空闲连接自动重试一次，代理与禁止重定向策略保持不变。
+- **更快的唤醒检测**：启动后前 20 秒每 0.2 秒探测一次（原为 1 秒）。
+- **`/ping` 命令**：显示 Telegram 与 Muse 延迟、模式与网关运行时长（不会唤醒 Muse）。
+- **安装向导**：`scripts/setup.py --keep-awake` 直接生成常驻在线配置。
+
 ## v3.6.4 · 2026-12-18
 
 ### English

@@ -218,6 +218,8 @@ DEFAULT_AMBIENT_WINDOW_SECS = 86400
 DEFAULT_WAKE_TIMEOUT_SEC = 600  # Muse cloud VM cold start takes 2-10 minutes after suspension
 WAKE_PROGRESS_SEC = 30.0        # how often the wake notice is refreshed while waiting
 CALLBACK_CLAIM_RENEW_SEC = 60.0  # independent of slow Telegram redelivery batches
+WAKE_FAST_POLL_SEC = 0.2          # socket probe interval right after starting the unit
+WAKE_FAST_POLL_WINDOW_SEC = 20.0  # fast polling window before falling back to 1s
 KEEP_AWAKE_RETRY_BASE_SEC = 30.0   # first retry delay after a failed always-on prewarm
 KEEP_AWAKE_RETRY_MAX_SEC = 600.0   # cap for the exponential prewarm backoff
 
@@ -1080,7 +1082,9 @@ class AccountRuntime:
                 if ((self.cfg.web_wake_profile or self.cfg.web_wake_cookie_file) and fallback is None
                         and now - started >= self.cfg.web_wake_after_sec):
                     fallback = asyncio.create_task(self._web_fallback(self.cfg.web_wake_cookie_file))
-                await asyncio.sleep(min(1.0, deadline - now))
+                # Poll fast while a warm unit is most likely to come up, then back off.
+                poll = WAKE_FAST_POLL_SEC if now - started < WAKE_FAST_POLL_WINDOW_SEC else 1.0
+                await asyncio.sleep(min(poll, deadline - now))
         finally:
             if fallback is not None:
                 fallback.cancel()
@@ -1445,6 +1449,7 @@ class Gateway:
     def __init__(self, cfg: GatewayConfig) -> None:
         self.cfg = cfg
         self.stop_event = asyncio.Event()
+        self.started_at = time.monotonic()
         self.runtimes: list[AccountRuntime] = []
         self.offsets: dict[str, int] = {}
         self._confirmed: dict[str, int] = {}
@@ -1810,10 +1815,54 @@ class Gateway:
         async with rt.keep_awake_lock:
             await self._release_keep_awake_locked(rt)
 
+    @staticmethod
+    def _fmt_duration(seconds: float) -> str:
+        seconds = int(max(0, seconds))
+        days, rem = divmod(seconds, 86400)
+        hours, rem = divmod(rem, 3600)
+        minutes, secs = divmod(rem, 60)
+        if days:
+            return f"{days}天{hours}小时"
+        if hours:
+            return f"{hours}小时{minutes}分"
+        if minutes:
+            return f"{minutes}分{secs}秒"
+        return f"{secs}秒"
+
+    async def _build_ping_text(self, rt: AccountRuntime) -> str:
+        """Latency probe for /ping. Never wakes Muse: it only probes an already-running unit."""
+        t0 = time.monotonic()
+        try:
+            await rt.tg.get_me()
+            tg_line = f"✅ {int((time.monotonic() - t0) * 1000)} ms"
+        except Exception as exc:
+            tg_line = f"❌ {type(exc).__name__}"
+        try:
+            active = await rt.is_service_active()
+        except Exception:
+            active = False
+        if active:
+            t1 = time.monotonic()
+            ready, name = await rt.sock.probe_ready()
+            ms = int((time.monotonic() - t1) * 1000)
+            muse_line = f"✅ {ms} ms ({name or rt.cfg.name})" if ready else f"🟡 服务运行中，尚未就绪（{ms} ms）"
+        else:
+            muse_line = "💤 已休眠（发消息自动唤醒）"
+        mode = "⚡ 常驻在线" if rt.keep_awake else f"按需唤醒（空闲 {rt.cfg.idle_timeout_sec}s 休眠）"
+        return (
+            f"🏓 Pong · {rt.cfg.name}\n"
+            f"Telegram API：{tg_line}\n"
+            f"Muse 连接：{muse_line}\n"
+            f"模式：{mode}\n"
+            f"网关运行时长：{self._fmt_duration(time.monotonic() - self.started_at)}\n"
+            f"进行中的回复：{rt.in_flight}"
+        )
+
     def _build_bot_commands(self, rt: AccountRuntime) -> list[dict[str, str]]:
         """Build the per-account native Telegram '/' menu matching enabled features."""
         commands = [
             {"command": "status", "description": "查看 Muse 唤醒/休眠状态与会话"},
+            {"command": "ping", "description": "测速：Telegram 与 Muse 连接延迟（不唤醒）"},
             {"command": "sleep", "description": "立即休眠并断开 Muse 连接"},
             {"command": "cancel", "description": "取消当前进行中的回复跟踪"},
             {"command": "sessions", "description": "查看所有侧会话列表"},
@@ -3307,6 +3356,11 @@ class Gateway:
             await rt.tg.send_message(
                 chat_id, reply, reply_to_message_id=reply_to, thread_id=thread_id
             )
+            return True
+
+        if base_cmd == "/ping":
+            text = await self._build_ping_text(rt)
+            await rt.tg.send_message(chat_id, text, reply_to_message_id=reply_to, thread_id=thread_id)
             return True
 
         if base_cmd == "/keepawake":
