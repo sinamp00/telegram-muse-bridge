@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import http.client
 import importlib
 import importlib.util
@@ -735,6 +736,30 @@ def split_telegram_text(text: str, limit: int = TG_MAX_CHARS) -> list[str]:
     return chunks
 
 
+_HTML_LINK_RE = re.compile(r'<a\s+href="([^"]*)"\s*>(.*?)</a>', re.IGNORECASE | re.DOTALL)
+_HTML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?>")
+
+
+def html_to_plain_text(text: str) -> str:
+    """Turn Telegram HTML back into readable plain text for the parse-error fallback.
+
+    Without this, a rejected HTML message is resent verbatim as plain text and
+    the user sees raw markup such as ``<b>`` and escaped entities like
+    ``&#x27;`` / ``&lt;`` instead of the reply. Link targets are kept as
+    ``label (url)`` so no information is lost.
+    """
+
+    def _link(m: re.Match[str]) -> str:
+        url, label = m.group(1), m.group(2)
+        plain_label = _HTML_TAG_RE.sub("", label)
+        if html.unescape(plain_label).strip() == html.unescape(url).strip():
+            return plain_label
+        return f"{plain_label} ({url})"
+
+    out = _HTML_LINK_RE.sub(_link, str(text or ""))
+    return html.unescape(_HTML_TAG_RE.sub("", out))
+
+
 def render_telegram_chunk(chunk: str, parse_mode: str) -> tuple[str, str | None]:
     """Convert Markdown chunk to Telegram HTML when parse_mode == 'HTML' and helper is loaded."""
     if parse_mode.upper() == "HTML" and _MD_TO_HTML is not None:
@@ -1158,6 +1183,8 @@ class TelegramClient:
             if parse_mode and is_parse:
                 log.warning("Telegram HTML parse error; retrying as plain text: %s", err_s[:200])
                 payload.pop("parse_mode", None)
+                if str(parse_mode).upper() == "HTML":
+                    payload["text"] = html_to_plain_text(payload["text"])
                 return await self.call("sendMessage", payload, timeout=20.0)
             raise
 
@@ -1199,6 +1226,8 @@ class TelegramClient:
             if parse_mode and is_parse:
                 log.warning("Telegram sendPhoto parse error; retrying as plain text: %s", err_s[:200])
                 fields.pop("parse_mode", None)
+                if str(parse_mode).upper() == "HTML" and fields.get("caption"):
+                    fields["caption"] = html_to_plain_text(fields["caption"])
                 return await self.call_multipart("sendPhoto", fields, files, timeout=timeout)
             raise
 
@@ -1240,6 +1269,8 @@ class TelegramClient:
             if parse_mode and is_parse:
                 log.warning("Telegram sendDocument parse error; retrying as plain text: %s", err_s[:200])
                 fields.pop("parse_mode", None)
+                if str(parse_mode).upper() == "HTML" and fields.get("caption"):
+                    fields["caption"] = html_to_plain_text(fields["caption"])
                 return await self.call_multipart("sendDocument", fields, files, timeout=timeout)
             raise
 
@@ -1285,6 +1316,8 @@ class TelegramClient:
             if parse_mode and is_parse:
                 log.warning("Telegram sendVideo parse error; retrying as plain text: %s", err_s[:200])
                 fields.pop("parse_mode", None)
+                if str(parse_mode).upper() == "HTML" and fields.get("caption"):
+                    fields["caption"] = html_to_plain_text(fields["caption"])
                 return await self.call_multipart("sendVideo", fields, files, timeout=timeout)
             raise
 
@@ -1464,6 +1497,7 @@ __all__ = [
     "_ensure_dynamic_credentials_shim",
     "_load_telegram_bot_helpers",
     "configure_logging",
+    "html_to_plain_text",
     "encode_multipart",
     "redact_secrets",
     "render_telegram_chunk",
