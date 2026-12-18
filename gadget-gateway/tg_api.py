@@ -9,6 +9,7 @@ Extracted from ``tg_muse_ondemand_gateway.py`` for modular reuse while preservin
 from __future__ import annotations
 
 import asyncio
+import http.client
 import importlib
 import importlib.util
 import json
@@ -16,6 +17,7 @@ import logging
 import re
 import ssl
 import sys
+import threading
 import time
 import traceback
 import types
@@ -212,6 +214,183 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
+class _KeepAlivePool:
+    """Thread-safe pool of persistent HTTP(S) connections for urllib openers.
+
+    urllib's stock handlers send ``Connection: close`` and pay a fresh TCP + TLS
+    handshake on every Bot API call (often 100-500 ms to api.telegram.org). This
+    pool keeps connections open between calls, so streaming edits, sendMessage
+    bursts and long polling reuse one socket per concurrent caller.
+
+    A connection goes back into rotation only when its previous response was
+    read to the end (Content-Length fully consumed, no ``Connection: close``).
+    Anything else is closed, so a half-read body can never corrupt a later call.
+    A request that fails on a *reused* socket because the server dropped the
+    idle connection is retried once on a fresh socket, as urllib3 does.
+    """
+
+    MAX_IDLE = 8
+    IDLE_TTL_SEC = 45.0
+    ABANDONED_SEC = 300.0
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # key -> list of [conn, last_response, last_used_monotonic]
+        self._entries: dict[tuple[str, str, str | None], list[list[Any]]] = {}
+
+    @staticmethod
+    def _reusable(resp: Any) -> bool:
+        if resp is None:
+            return False
+        try:
+            return (
+                resp.isclosed()
+                and not resp.will_close
+                and not getattr(resp, "chunked", False)
+                and getattr(resp, "length", None) == 0
+            )
+        except Exception:
+            return False
+
+    def acquire(self, key: tuple[str, str, str | None]) -> Any | None:
+        now = time.monotonic()
+        with self._lock:
+            entries = self._entries.get(key, [])
+            keep: list[list[Any]] = []
+            found = None
+            for entry in entries:
+                conn, resp, used = entry
+                closed = False
+                try:
+                    closed = resp is None or resp.isclosed()
+                except Exception:
+                    closed = True
+                if not closed:
+                    # Still being read by another caller; forget it only if abandoned.
+                    if now - used > self.ABANDONED_SEC:
+                        conn.close()
+                    else:
+                        keep.append(entry)
+                    continue
+                if found is None and self._reusable(resp) and now - used < self.IDLE_TTL_SEC:
+                    found = conn
+                    continue
+                conn.close()
+            self._entries[key] = keep
+            return found
+
+    def release(self, key: tuple[str, str, str | None], conn: Any, resp: Any) -> None:
+        with self._lock:
+            entries = self._entries.setdefault(key, [])
+            entries.append([conn, resp, time.monotonic()])
+            while len(entries) > self.MAX_IDLE:
+                old = entries.pop(0)
+                try:
+                    if old[1] is None or old[1].isclosed():
+                        old[0].close()
+                    else:
+                        # Still in use: keep it, drop it from tracking only.
+                        pass
+                except Exception:
+                    pass
+
+    def close_all(self) -> None:
+        with self._lock:
+            for entries in self._entries.values():
+                for conn, _resp, _used in entries:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            self._entries.clear()
+
+
+_STALE_SOCKET_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    ConnectionResetError,
+    BrokenPipeError,
+    ConnectionAbortedError,
+)
+
+
+def _keepalive_open(handler: Any, conn_cls: Any, req: urllib.request.Request, **conn_kwargs: Any) -> Any:
+    """Keep-alive counterpart of ``urllib.request.AbstractHTTPHandler.do_open``."""
+    host = req.host
+    if not host:
+        raise urllib.error.URLError("no host given")
+    tunnel_host = getattr(req, "_tunnel_host", None)
+    key = (conn_cls.__name__, host, tunnel_host)
+    headers = dict(req.unredirected_hdrs)
+    headers.update({k: v for k, v in req.headers.items() if k not in headers})
+    headers["Connection"] = "keep-alive"
+    headers = {name.title(): val for name, val in headers.items()}
+    tunnel_headers: dict[str, str] = {}
+    if "Proxy-Authorization" in headers:
+        tunnel_headers["Proxy-Authorization"] = headers.pop("Proxy-Authorization")
+
+    for attempt in range(2):
+        conn = handler._pool.acquire(key)
+        reused = conn is not None
+        if conn is None:
+            conn = conn_cls(host, timeout=req.timeout, **conn_kwargs)
+            if tunnel_host:
+                conn.set_tunnel(tunnel_host, headers=tunnel_headers)
+        else:
+            conn.timeout = req.timeout
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(req.timeout)
+                except OSError:
+                    pass
+        try:
+            try:
+                conn.request(
+                    req.get_method(), req.selector, req.data, headers,
+                    encode_chunked=req.has_header("Transfer-encoding"),
+                )
+            except OSError as err:
+                raise urllib.error.URLError(err)
+            resp = conn.getresponse()
+        except _STALE_SOCKET_ERRORS:
+            conn.close()
+            if reused and attempt == 0:
+                continue
+            raise urllib.error.URLError("connection closed by remote")
+        except urllib.error.URLError as err:
+            conn.close()
+            if reused and attempt == 0 and isinstance(err.reason, _STALE_SOCKET_ERRORS):
+                continue
+            raise
+        except BaseException:
+            conn.close()
+            raise
+        handler._pool.release(key, conn, resp)
+        resp.url = req.get_full_url()
+        resp.msg = resp.reason
+        return resp
+    raise urllib.error.URLError("connection closed by remote")
+
+
+class _KeepAliveHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, context: ssl.SSLContext | None = None) -> None:
+        super().__init__(context=context)
+        self._ssl_context = context
+        self._pool = _KeepAlivePool()
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return _keepalive_open(self, http.client.HTTPSConnection, req, context=self._ssl_context)
+
+
+class _KeepAliveHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self) -> None:
+        super().__init__()
+        self._pool = _KeepAlivePool()
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return _keepalive_open(self, http.client.HTTPConnection, req)
+
+
 def sanitize_inbox_filename(raw: str, fallback: str = "file.bin", max_len: int = 96) -> str:
     """Reduce an arbitrary Telegram file name to a safe basename under the inbox dir."""
     name = Path(str(raw or "")).name
@@ -385,8 +564,11 @@ class TelegramClient:
         )
         self.base_url = f"{self.api_base}/bot{token}"
         self.file_base_url = f"{self.api_base}/file/bot{token}"
+        self._https_handler = _KeepAliveHTTPSHandler(context=ssl.create_default_context())
+        self._http_handler = _KeepAliveHTTPHandler()
         self._opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+            self._https_handler,
+            self._http_handler,
             _NoRedirectHandler(),
         )
         self._draft_unsupported_bot: bool = False
@@ -1019,6 +1201,9 @@ __all__ = [
     "_HOST_LABEL_RE",
     "_IS_PARSE_ERROR",
     "_MD_TO_HTML",
+    "_KeepAliveHTTPHandler",
+    "_KeepAliveHTTPSHandler",
+    "_KeepAlivePool",
     "_NoRedirectHandler",
     "_TG_BOT_TOKEN_RE",
     "_TG_BOT_URL_TOKEN_RE",

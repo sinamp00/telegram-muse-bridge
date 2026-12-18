@@ -5,11 +5,19 @@
 ### English
 
 - **Always-on mode (`keep_awake`)**: new per-account / `defaults` config flag and owner-only `/keepawake [on|off|default]` command. While enabled, the gateway holds a heartbeated cross-process `keep_awake` lease (added to `SLEEP_BLOCKING_KINDS`, so the WeChat bridge also refuses to idle-sleep the unit), prewarms the Muse connection on startup and on every watchdog tick, and retries failed prewarms with exponential backoff (30 s → 10 min) instead of hammering a suspended VM. `/status` and `/sleep` reflect the mode. Default stays `false`.
+- **Faster Telegram I/O (keep-alive connection pool)**: `TelegramClient` now reuses persistent HTTP(S) connections instead of opening a new TCP + TLS connection per Bot API call (urllib sends `Connection: close` by default). This cuts the handshake (typically 100–500 ms) from every `sendMessage`, streaming edit, upload and long poll. Only connections whose previous response was fully read are reused. A request that fails on a server-closed idle socket is retried once on a fresh one, and `HTTPS_PROXY` tunnels and the no-redirect policy are preserved.
+- **Faster wake detection**: the readiness probe polls every 0.2 s for the first 20 s after starting the unit (previously 1 s).
+- **`/ping` command**: Telegram API and Muse socket latency, mode and gateway uptime. It never wakes Muse.
+- **Setup wizard**: `scripts/setup.py --keep-awake` writes always-on mode into the generated config.
 - **Persian documentation**: added `README_FA.md` with a quick start, command reference and always-on guide.
 
 ### 中文
 
 - **常驻在线模式（`keep_awake`）**：新增账号级 / `defaults` 配置项与仅限白名单的 `/keepawake [on|off|default]` 命令。开启后网关持有带心跳的跨进程 `keep_awake` 租约（已加入 `SLEEP_BLOCKING_KINDS`，微信桥同样不会空闲休眠），启动时及每个看门狗周期预热 Muse 连接，预热失败按指数退避（30 秒 → 10 分钟）重试。`/status` 与 `/sleep` 会显示该模式。默认仍为 `false`。
+- **Telegram 连接复用（keep-alive 连接池）**：每次 Bot API 调用不再重新建立 TCP + TLS 连接，流式编辑、发送与长轮询明显更快；仅复用已完整读取响应的连接，服务端关闭的空闲连接会自动重试一次，代理与禁止重定向策略保持不变。
+- **更快的唤醒检测**：启动后前 20 秒每 0.2 秒探测一次（原为 1 秒）。
+- **`/ping` 命令**：显示 Telegram 与 Muse 延迟、模式与网关运行时长（不会唤醒 Muse）。
+- **安装向导**：`scripts/setup.py --keep-awake` 直接生成常驻在线配置。
 - **波斯语文档**：新增 `README_FA.md`。
 
 ## v3.6.2 · 2026-12-18
