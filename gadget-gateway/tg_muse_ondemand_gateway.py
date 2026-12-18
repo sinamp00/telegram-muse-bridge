@@ -218,6 +218,8 @@ DEFAULT_AMBIENT_WINDOW_SECS = 86400
 DEFAULT_WAKE_TIMEOUT_SEC = 600  # Muse cloud VM cold start takes 2-10 minutes after suspension
 WAKE_PROGRESS_SEC = 30.0        # how often the wake notice is refreshed while waiting
 CALLBACK_CLAIM_RENEW_SEC = 60.0  # independent of slow Telegram redelivery batches
+ON_RECORD_TIMEOUT_SEC = 20.0      # per-invocation cap for hooks.on_record_script
+ON_RECORD_DRAIN_SEC = 25.0        # shutdown grace for in-flight on_record hooks
 KEEP_AWAKE_RETRY_BASE_SEC = 30.0   # first retry delay after a failed always-on prewarm
 KEEP_AWAKE_RETRY_MAX_SEC = 600.0   # cap for the exponential prewarm backoff
 
@@ -1470,6 +1472,8 @@ class Gateway:
         self.session_locks: dict[str, asyncio.Lock] = {}
         self._callback_claims: dict[tuple[str, str], str] = {}
         self._handler_tasks: set[asyncio.Task] = set()
+        # Fire-and-forget work (e.g. on_record hooks) that must outlive its caller.
+        self._background_tasks: set[asyncio.Task] = set()
         self._active_watches: dict[tuple[str, int, int | None], dict[str, Any]] = {}
         self._watch_tokens: dict[str, tuple[str, int, int | None]] = {}
         self._active_turns: dict[tuple[str, int, int | None], dict[str, Any]] = {}
@@ -2976,6 +2980,7 @@ class Gateway:
         script = self.cfg.on_record_script
         if not script or not Path(script).is_file():
             return
+        proc: asyncio.subprocess.Process | None = None
         event = {
             "agent_name": rt.cfg.name,
             "chat_id": chat_id,
@@ -2998,12 +3003,49 @@ class Gateway:
             )
             _, stderr = await asyncio.wait_for(
                 proc.communicate(json.dumps(event, ensure_ascii=False).encode("utf-8")),
-                timeout=20.0,
+                timeout=ON_RECORD_TIMEOUT_SEC,
             )
             if proc.returncode != 0:
                 log.warning("[%s] on_record_script rc=%d: %s", rt.cfg.name, proc.returncode, stderr.decode("utf-8", "replace")[:200])
-        except Exception as exc:
-            log.warning("[%s] on_record_script failed: %s", rt.cfg.name, exc)
+        except BaseException as exc:
+            # A hung or interrupted hook must never be left running as an orphan.
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except BaseException:
+                    pass
+            if not isinstance(exc, Exception):
+                raise
+            log.warning("[%s] on_record_script failed: %s", rt.cfg.name, str(exc) or type(exc).__name__)
+
+    def _schedule_on_record(
+        self,
+        rt: AccountRuntime,
+        chat_id: int,
+        thread_id: int | None,
+        source_message_id: int,
+        records: Iterable[tuple[str, str]],
+    ) -> asyncio.Task[None]:
+        """Run on_record hooks in the background, in order, with a strong task reference.
+
+        Records of one turn run sequentially so the external store always sees the
+        user message before the assistant reply. The task is tracked so it is not
+        garbage-collected mid-run and is drained on shutdown.
+        """
+        items = tuple(records)
+
+        async def _run() -> None:
+            for role, text in items:
+                await self._fire_on_record_hook(rt, chat_id, thread_id, source_message_id, role, text)
+
+        task = asyncio.create_task(_run())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
 
     def _inbox_dir_for(self, rt: AccountRuntime) -> Path:
         root = Path(self.cfg.inbox_dir)
@@ -4269,13 +4311,9 @@ class Gateway:
                              len(reply_text), view.task_result or "")
 
                     if self.cfg.on_record_script and reply_text.strip():
-                        asyncio.create_task(
-                            self._fire_on_record_hook(rt, chat_id, thread_id, msg_id, "user", cleaned_text)
-                        )
-                        asyncio.create_task(
-                            self._fire_on_record_hook(
-                                rt, chat_id, thread_id, msg_id, "assistant", reply_text
-                            )
+                        self._schedule_on_record(
+                            rt, chat_id, thread_id, msg_id,
+                            (("user", cleaned_text), ("assistant", reply_text)),
                         )
             except StaleCallbackClaim:
                 return  # another worker has already recovered this lease
@@ -5551,6 +5589,15 @@ class Gateway:
                 t.cancel()
             if handlers:
                 await asyncio.gather(*handlers, return_exceptions=True)
+            # Give background hooks a bounded chance to finish (each hook is
+            # already capped at 20s), then cancel; cancellation kills the child.
+            background = list(self._background_tasks)
+            if background:
+                _done, pending = await asyncio.wait(background, timeout=ON_RECORD_DRAIN_SEC)
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
             for rt in self.runtimes:
                 await self._release_keep_awake(rt)
             for rt in self.runtimes:
