@@ -123,6 +123,52 @@ def _ledger_record(chat_id, key, message_ids, status="SENT", error=""):
         _ledger_save_unlocked(entries[-LEDGER_MAX_ENTRIES:])
 
 
+_SIMPLE_TAG_RE = re.compile(r"<(/?)(b|i|s)>")
+
+
+def _balance_html_tags(fragment):
+    """Make the simple formatting tags emitted by the converter properly nested.
+
+    Only touches <b>, <i> and <s> (the tags produced by the regex passes; code
+    and links are still opaque placeholders at this point). An end tag that
+    closes an outer element first closes and later reopens the inner ones,
+    stray end tags are dropped and anything left open is closed at the end.
+    """
+    stack = []
+    parts = []
+    pos = 0
+    for m in _SIMPLE_TAG_RE.finditer(fragment):
+        parts.append(fragment[pos:m.start()])
+        pos = m.end()
+        closing, name = m.group(1), m.group(2)
+        if not closing:
+            stack.append(name)
+            parts.append(f"<{name}>")
+            continue
+        if name not in stack:
+            continue  # stray end tag
+        reopen = []
+        while stack[-1] != name:
+            inner = stack.pop()
+            parts.append(f"</{inner}>")
+            reopen.append(inner)
+        stack.pop()
+        parts.append(f"</{name}>")
+        for inner in reversed(reopen):
+            stack.append(inner)
+            parts.append(f"<{inner}>")
+    parts.append(fragment[pos:])
+    for name in reversed(stack):
+        parts.append(f"</{name}>")
+    out = "".join(parts)
+    # Drop empty pairs created by close/reopen (e.g. "<i></i>").
+    prev = None
+    while prev != out:
+        prev = out
+        out = re.sub(r"<(b|i|s)></\1>", "", out)
+    return out
+
+
 def markdown_to_telegram_html(text):
     """Convert common Markdown constructs into Telegram-safe HTML.
 
@@ -154,7 +200,9 @@ def markdown_to_telegram_html(text):
     def _repl_inline(m):
         return _stash(f"<code>{html.escape(m.group(1))}</code>")
 
-    out = re.sub(r"`([^`\n]+)`", _repl_inline, out)
+    # Never let inline code span a stashed placeholder (e.g. a fenced block):
+    # that would emit <code><pre>...</pre></code>, which Telegram rejects.
+    out = re.sub(r"`([^`\n\x00]+)`", _repl_inline, out)
 
     # 3. Escape remaining raw HTML characters
     out = html.escape(out)
@@ -188,6 +236,11 @@ def markdown_to_telegram_html(text):
 
     # 8. Italic *text* (avoid matching list bullets at line start)
     out = re.sub(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)", r"<i>\1</i>", out)
+
+    # Regex passes can overlap (e.g. ***x*** or **a *b** c*) and emit misnested
+    # tags such as <b><i>x</b></i>. Telegram rejects those with "can't parse
+    # entities", so repair nesting before restoring code/link placeholders.
+    out = _balance_html_tags(out)
 
     # Restore placeholders in reverse order so nested placeholders (e.g. [`code`](url)) expand cleanly.
     for token, rendered in reversed(list(placeholders.items())):
