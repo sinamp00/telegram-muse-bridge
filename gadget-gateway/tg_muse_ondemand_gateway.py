@@ -579,6 +579,9 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         item_enable_streaming = item.get("enable_streaming_replies")
         item_stream_interval = item.get("stream_edit_interval_sec")
         item_stt = _parse_stt_config(item["stt"]) if "stt" in item and item["stt"] is not None else None
+        item_keep_awake = item.get("keep_awake", defaults.get("keep_awake", False))
+        if not isinstance(item_keep_awake, bool):
+            raise ValueError(f"Account {name}: keep_awake must be a boolean")
         accounts.append(
             AccountConfig(
                 name=name,
@@ -604,9 +607,7 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
                 use_side_chat=bool(
                     item.get("use_side_chat", defaults.get("use_side_chat", False))
                 ),
-                keep_awake=bool(
-                    item.get("keep_awake", defaults.get("keep_awake", False))
-                ),
+                keep_awake=item_keep_awake,
                 notify_on_wake=bool(
                     item.get("notify_on_wake", defaults.get("notify_on_wake", True))
                 ),
@@ -861,6 +862,7 @@ class AccountRuntime:
     keep_awake_override: bool | None = None
     keep_awake_holder: str | None = None
     keep_awake_task: "asyncio.Task[Any] | None" = None
+    keep_awake_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     keep_awake_failures: int = 0
     keep_awake_retry_at: float = 0.0
 
@@ -1661,7 +1663,13 @@ class Gateway:
     # ------------------------------------------------------------------
     # Always-on (keep_awake) mode
     # ------------------------------------------------------------------
-    def _maintain_keep_awake(self, rt: AccountRuntime) -> None:
+    def _keep_awake_lease_ttl_sec(self) -> float:
+        return max(
+            DEFAULT_KEEP_AWAKE_LEASE_TTL_SEC,
+            float(self.cfg.watchdog_interval_sec) * 3.0,
+        )
+
+    async def _maintain_keep_awake(self, rt: AccountRuntime) -> None:
         """Hold the cross-channel keep_awake lease and keep the Muse connection warm.
 
         Called from the idle watchdog on every tick. The lease is what stops the
@@ -1670,45 +1678,49 @@ class Gateway:
         message. Failed prewarms back off exponentially so a suspended VM that
         needs a manual login is not hammered.
         """
-        lease_store = rt.lease_store or self.lease_store
-        if not rt.keep_awake:
-            self._release_keep_awake(rt)
-            rt.keep_awake_failures = 0
-            rt.keep_awake_retry_at = 0.0
-            return
-        if lease_store is not None:
-            held = False
-            if rt.keep_awake_holder:
-                try:
-                    held = lease_store.heartbeat(
-                        rt.cfg.name,
-                        LEASE_KEEP_AWAKE,
-                        rt.keep_awake_holder,
-                        ttl_sec=DEFAULT_KEEP_AWAKE_LEASE_TTL_SEC,
-                    )
-                except Exception:
-                    log.debug("[%s] keep_awake heartbeat failed", rt.cfg.name, exc_info=True)
-            if not held:
-                try:
-                    lease = lease_store.try_acquire(
-                        rt.cfg.name,
-                        LEASE_KEEP_AWAKE,
-                        account=rt.cfg.name,
-                        holder_id=rt.keep_awake_holder or uuid.uuid4().hex,
-                        channel=rt.channel,
-                        ttl_sec=DEFAULT_KEEP_AWAKE_LEASE_TTL_SEC,
-                        metadata={"source": "keep_awake"},
-                    )
-                except Exception:
-                    log.warning("[%s] keep_awake lease acquire failed", rt.cfg.name, exc_info=True)
-                    lease = None
-                rt.keep_awake_holder = lease.holder_id if lease is not None else rt.keep_awake_holder
-        rt.last_active_at = time.monotonic()
-        if rt.keep_awake_task is not None and not rt.keep_awake_task.done():
-            return
-        if time.monotonic() < rt.keep_awake_retry_at:
-            return
-        rt.keep_awake_task = asyncio.create_task(self._keep_awake_prewarm(rt))
+        async with rt.keep_awake_lock:
+            lease_store = rt.lease_store or self.lease_store
+            if not rt.keep_awake:
+                await self._release_keep_awake_locked(rt)
+                rt.keep_awake_failures = 0
+                rt.keep_awake_retry_at = 0.0
+                return
+            ttl_sec = self._keep_awake_lease_ttl_sec()
+            if lease_store is not None:
+                held = False
+                if rt.keep_awake_holder:
+                    try:
+                        held = await asyncio.to_thread(
+                            lease_store.heartbeat,
+                            rt.cfg.name,
+                            LEASE_KEEP_AWAKE,
+                            rt.keep_awake_holder,
+                            ttl_sec=ttl_sec,
+                        )
+                    except Exception:
+                        log.debug("[%s] keep_awake heartbeat failed", rt.cfg.name, exc_info=True)
+                if not held:
+                    try:
+                        lease = await asyncio.to_thread(
+                            lease_store.try_acquire,
+                            rt.cfg.name,
+                            LEASE_KEEP_AWAKE,
+                            account=rt.cfg.name,
+                            holder_id=rt.keep_awake_holder or uuid.uuid4().hex,
+                            channel=rt.channel,
+                            ttl_sec=ttl_sec,
+                            metadata={"source": "keep_awake"},
+                        )
+                    except Exception:
+                        log.warning("[%s] keep_awake lease acquire failed", rt.cfg.name, exc_info=True)
+                        lease = None
+                    rt.keep_awake_holder = lease.holder_id if lease is not None else rt.keep_awake_holder
+            rt.last_active_at = time.monotonic()
+            if rt.keep_awake_task is not None and not rt.keep_awake_task.done():
+                return
+            if time.monotonic() < rt.keep_awake_retry_at:
+                return
+            rt.keep_awake_task = asyncio.create_task(self._keep_awake_prewarm(rt))
 
     async def _keep_awake_prewarm(self, rt: AccountRuntime) -> None:
         try:
@@ -1741,18 +1753,26 @@ class Gateway:
             except Exception:
                 log.debug("[%s] keep_awake hub attach failed", rt.cfg.name, exc_info=True)
 
-    def _release_keep_awake(self, rt: AccountRuntime) -> None:
-        if rt.keep_awake_task is not None and not rt.keep_awake_task.done():
-            rt.keep_awake_task.cancel()
+    async def _release_keep_awake_locked(self, rt: AccountRuntime) -> None:
+        task = rt.keep_awake_task
         rt.keep_awake_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         holder = rt.keep_awake_holder
         rt.keep_awake_holder = None
         lease_store = rt.lease_store or self.lease_store
         if holder and lease_store is not None:
             try:
-                lease_store.release(rt.cfg.name, LEASE_KEEP_AWAKE, holder)
+                await asyncio.to_thread(
+                    lease_store.release, rt.cfg.name, LEASE_KEEP_AWAKE, holder
+                )
             except Exception:
                 log.debug("[%s] keep_awake lease release failed", rt.cfg.name, exc_info=True)
+
+    async def _release_keep_awake(self, rt: AccountRuntime) -> None:
+        async with rt.keep_awake_lock:
+            await self._release_keep_awake_locked(rt)
 
     def _build_bot_commands(self, rt: AccountRuntime) -> list[dict[str, str]]:
         """Build the per-account native Telegram '/' menu matching enabled features."""
@@ -3139,13 +3159,18 @@ class Gateway:
             if arg:
                 rt.keep_awake_retry_at = 0.0
                 rt.keep_awake_failures = 0
-                self._maintain_keep_awake(rt)
+                await self._maintain_keep_awake(rt)
             source = "运行时覆盖" if rt.keep_awake_override is not None else "配置文件 keep_awake"
             if rt.keep_awake:
                 reply = (
                     f"⚡ 常驻在线模式：开启（来源：{source}）\n"
                     "Muse 连接保持预热，不会自动休眠，消息无需等待冷启动。"
                 )
+                if rt.cfg.web_wake_profile or rt.cfg.web_wake_cookie_file:
+                    reply += (
+                        "\n⚠️ 注意：当前账号已启用 Web Wake；当云端 VM 被 Meta 挂起时，"
+                        "常驻在线会自动拉起 Chromium 重新唤醒云端 VM，会持续消耗云端配额与本机资源。"
+                    )
             else:
                 reply = (
                     f"💤 常驻在线模式：关闭（来源：{source}）\n"
@@ -4572,7 +4597,7 @@ class Gateway:
                 log.warning("channel alert relay failed (non-fatal)", exc_info=True)
             for rt in self.runtimes:
                 try:
-                    self._maintain_keep_awake(rt)
+                    await self._maintain_keep_awake(rt)
                 except Exception:
                     log.warning("[%s] keep_awake maintenance failed", rt.cfg.name, exc_info=True)
             for rt in self.runtimes:
@@ -5215,7 +5240,7 @@ class Gateway:
             if rt.keep_awake:
                 log.info("[%s] keep_awake enabled: prewarming Muse connection on startup", rt.cfg.name)
                 try:
-                    self._maintain_keep_awake(rt)
+                    await self._maintain_keep_awake(rt)
                 except Exception:
                     log.warning("[%s] keep_awake startup prewarm failed", rt.cfg.name, exc_info=True)
 
@@ -5288,7 +5313,7 @@ class Gateway:
         if handlers:
             await asyncio.gather(*handlers, return_exceptions=True)
         for rt in self.runtimes:
-            self._release_keep_awake(rt)
+            await self._release_keep_awake(rt)
         for rt in self.runtimes:
             if rt.hub is not None:
                 await rt.hub.shutdown()

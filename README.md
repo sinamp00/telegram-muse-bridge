@@ -168,7 +168,7 @@ See [`docs/MODE1_IN_VM_GUIDE.md`](docs/MODE1_IN_VM_GUIDE.md) for the complete Mo
 | :--- | :---: | :--- |
 | `/status` | No | Show awake/sleeping state, active session, and idle sleep countdown |
 | `/sleep` | No | Immediately disconnect `musegadget` (blocked safely if a turn or native approval is pending) |
-| `/keepawake [on\|off\|default]` | No | Always-on mode: keep the Muse connection prewarmed and never auto-sleep, so replies start instantly (see `keep_awake`) |
+| `/keepawake [on\|off\|default]` | On enable | Always-on mode: keep the Muse connection prewarmed and never auto-sleep (note: when combined with `web_wake_profile`, suspended cloud VMs are periodically woken via Chromium) |
 | `/new` | No | Create a fresh isolated Side Chat (`UUIDv5`) |
 | `/main` | No | Switch back to Muse main chat |
 | `/sessions` | No | List tracked side chats (`/use <n>` to switch, `/rename <n> <name>` to label) |
