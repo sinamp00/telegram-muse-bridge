@@ -23,6 +23,7 @@
   },
   "defaults": {
     "idle_timeout_sec": 600,
+    "keep_awake": false,
     "wake_timeout_sec": 600,
     "reply_timeout_sec": 300,
     "use_side_chat": false,

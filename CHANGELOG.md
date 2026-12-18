@@ -1,5 +1,17 @@
 # Telegram Muse Bridge Plus
 
+## Unreleased
+
+### English
+
+- **Always-on mode (`keep_awake`)**: new per-account / `defaults` config flag and owner-only `/keepawake [on|off|default]` command. While enabled, the gateway holds a heartbeated cross-process `keep_awake` lease (added to `SLEEP_BLOCKING_KINDS`, so the WeChat bridge also refuses to idle-sleep the unit), prewarms the Muse connection on startup and on every watchdog tick, and retries failed prewarms with exponential backoff (30 s → 10 min) instead of hammering a suspended VM. `/status` and `/sleep` reflect the mode. Default stays `false`.
+- **Persian documentation**: added `README_FA.md` with a quick start, command reference and always-on guide.
+
+### 中文
+
+- **常驻在线模式（`keep_awake`）**：新增账号级 / `defaults` 配置项与仅限白名单的 `/keepawake [on|off|default]` 命令。开启后网关持有带心跳的跨进程 `keep_awake` 租约（已加入 `SLEEP_BLOCKING_KINDS`，微信桥同样不会空闲休眠），启动时及每个看门狗周期预热 Muse 连接，预热失败按指数退避（30 秒 → 10 分钟）重试。`/status` 与 `/sleep` 会显示该模式。默认仍为 `false`。
+- **波斯语文档**：新增 `README_FA.md`。
+
 ## v3.6.2 · 2026-12-18
 
 ### English

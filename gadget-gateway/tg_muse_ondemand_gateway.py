@@ -78,9 +78,11 @@ from runtime_lease import (
     DEFAULT_SESSION_LEASE_TTL_SEC,
     DEFAULT_SLEEP_LEASE_TTL_SEC,
     DEFAULT_TURN_SUBMIT_LEASE_TTL_SEC,
+    DEFAULT_KEEP_AWAKE_LEASE_TTL_SEC,
     DEFAULT_WAKE_LEASE_TTL_SEC,
     LEASE_APPROVAL_PENDING,
     LEASE_BROWSER_SESSION,
+    LEASE_KEEP_AWAKE,
     LEASE_SESSION,
     LEASE_TURN_SUBMIT,
     LEASE_WAKE,
@@ -211,6 +213,8 @@ DEFAULT_AMBIENT_WINDOW_SECS = 86400
 DEFAULT_WAKE_TIMEOUT_SEC = 600  # Muse cloud VM cold start takes 2-10 minutes after suspension
 WAKE_PROGRESS_SEC = 30.0        # how often the wake notice is refreshed while waiting
 CALLBACK_CLAIM_RENEW_SEC = 60.0  # independent of slow Telegram redelivery batches
+KEEP_AWAKE_RETRY_BASE_SEC = 30.0   # first retry delay after a failed always-on prewarm
+KEEP_AWAKE_RETRY_MAX_SEC = 600.0   # cap for the exponential prewarm backoff
 
 
 @dataclass
@@ -222,6 +226,9 @@ class AccountConfig:
     idle_timeout_sec: int = 600
     wake_timeout_sec: int = DEFAULT_WAKE_TIMEOUT_SEC
     reply_timeout_sec: int = 300
+    # Always-on mode: never auto-sleep and proactively keep the Muse connection warm,
+    # so replies start instantly instead of waiting for a cold start.
+    keep_awake: bool = False
     use_side_chat: bool = False
     notify_on_wake: bool = True
     parse_mode: str = "HTML"
@@ -574,6 +581,9 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
                 use_side_chat=bool(
                     item.get("use_side_chat", defaults.get("use_side_chat", False))
                 ),
+                keep_awake=bool(
+                    item.get("keep_awake", defaults.get("keep_awake", False))
+                ),
                 notify_on_wake=bool(
                     item.get("notify_on_wake", defaults.get("notify_on_wake", True))
                 ),
@@ -815,6 +825,20 @@ class AccountRuntime:
     web_waking: bool = False
 
     web_alert_at: float = 0
+
+    # Always-on state. ``keep_awake_override`` is set by /keepawake at runtime and
+    # wins over ``cfg.keep_awake`` until the gateway restarts.
+    keep_awake_override: bool | None = None
+    keep_awake_holder: str | None = None
+    keep_awake_task: "asyncio.Task[Any] | None" = None
+    keep_awake_failures: int = 0
+    keep_awake_retry_at: float = 0.0
+
+    @property
+    def keep_awake(self) -> bool:
+        if self.keep_awake_override is not None:
+            return self.keep_awake_override
+        return bool(self.cfg.keep_awake)
 
     async def _web_fallback(self, cookie_file: str | None) -> None:
         self.web_waking = True
@@ -1591,6 +1615,102 @@ class Gateway:
             return max(0.5, min(30.0, float(rt.cfg.stream_edit_interval_sec)))
         return max(0.5, min(30.0, float(self.cfg.stream_edit_interval_sec)))
 
+    # ------------------------------------------------------------------
+    # Always-on (keep_awake) mode
+    # ------------------------------------------------------------------
+    def _maintain_keep_awake(self, rt: AccountRuntime) -> None:
+        """Hold the cross-channel keep_awake lease and keep the Muse connection warm.
+
+        Called from the idle watchdog on every tick. The lease is what stops the
+        WeChat bridge (and any other process sharing the ledger) from sleeping the
+        unit; the prewarm task is what removes the cold-start delay for the next
+        message. Failed prewarms back off exponentially so a suspended VM that
+        needs a manual login is not hammered.
+        """
+        lease_store = rt.lease_store or self.lease_store
+        if not rt.keep_awake:
+            self._release_keep_awake(rt)
+            rt.keep_awake_failures = 0
+            rt.keep_awake_retry_at = 0.0
+            return
+        if lease_store is not None:
+            held = False
+            if rt.keep_awake_holder:
+                try:
+                    held = lease_store.heartbeat(
+                        rt.cfg.name,
+                        LEASE_KEEP_AWAKE,
+                        rt.keep_awake_holder,
+                        ttl_sec=DEFAULT_KEEP_AWAKE_LEASE_TTL_SEC,
+                    )
+                except Exception:
+                    log.debug("[%s] keep_awake heartbeat failed", rt.cfg.name, exc_info=True)
+            if not held:
+                try:
+                    lease = lease_store.try_acquire(
+                        rt.cfg.name,
+                        LEASE_KEEP_AWAKE,
+                        account=rt.cfg.name,
+                        holder_id=rt.keep_awake_holder or uuid.uuid4().hex,
+                        channel=rt.channel,
+                        ttl_sec=DEFAULT_KEEP_AWAKE_LEASE_TTL_SEC,
+                        metadata={"source": "keep_awake"},
+                    )
+                except Exception:
+                    log.warning("[%s] keep_awake lease acquire failed", rt.cfg.name, exc_info=True)
+                    lease = None
+                rt.keep_awake_holder = lease.holder_id if lease is not None else rt.keep_awake_holder
+        rt.last_active_at = time.monotonic()
+        if rt.keep_awake_task is not None and not rt.keep_awake_task.done():
+            return
+        if time.monotonic() < rt.keep_awake_retry_at:
+            return
+        rt.keep_awake_task = asyncio.create_task(self._keep_awake_prewarm(rt))
+
+    async def _keep_awake_prewarm(self, rt: AccountRuntime) -> None:
+        try:
+            ready, woke_now = await rt.ensure_awake()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            rt.keep_awake_failures += 1
+            delay = min(
+                KEEP_AWAKE_RETRY_MAX_SEC,
+                KEEP_AWAKE_RETRY_BASE_SEC * (2 ** (rt.keep_awake_failures - 1)),
+            )
+            rt.keep_awake_retry_at = time.monotonic() + delay
+            log.warning(
+                "[%s] keep_awake prewarm failed (%s); retry in %ds",
+                rt.cfg.name,
+                exc,
+                int(delay),
+            )
+            return
+        if not ready:
+            return
+        rt.keep_awake_failures = 0
+        rt.keep_awake_retry_at = 0.0
+        if woke_now:
+            log.info("[%s] keep_awake: Muse connection prewarmed", rt.cfg.name)
+        if rt.hub is not None and self._native_approvals_enabled(rt):
+            try:
+                rt.hub.get(None)
+            except Exception:
+                log.debug("[%s] keep_awake hub attach failed", rt.cfg.name, exc_info=True)
+
+    def _release_keep_awake(self, rt: AccountRuntime) -> None:
+        if rt.keep_awake_task is not None and not rt.keep_awake_task.done():
+            rt.keep_awake_task.cancel()
+        rt.keep_awake_task = None
+        holder = rt.keep_awake_holder
+        rt.keep_awake_holder = None
+        lease_store = rt.lease_store or self.lease_store
+        if holder and lease_store is not None:
+            try:
+                lease_store.release(rt.cfg.name, LEASE_KEEP_AWAKE, holder)
+            except Exception:
+                log.debug("[%s] keep_awake lease release failed", rt.cfg.name, exc_info=True)
+
     def _build_bot_commands(self, rt: AccountRuntime) -> list[dict[str, str]]:
         """Build the per-account native Telegram '/' menu matching enabled features."""
         commands = [
@@ -1602,6 +1722,7 @@ class Gateway:
             {"command": "new", "description": "新建一个隔离侧会话"},
             {"command": "rename", "description": "给指定侧会话重命名"},
             {"command": "main", "description": "切回 Muse 主对话"},
+            {"command": "keepawake", "description": "常驻在线模式：on / off / default"},
         ]
         if self._native_approvals_enabled(rt) or self._native_approval_notices_enabled(rt):
             commands.append(
@@ -1624,6 +1745,7 @@ class Gateway:
             "use": "/use <序号> — 切换到指定侧会话（0 = 主对话）",
             "rename": "/rename <序号> <名称> — 给侧会话起名",
             "watch": "/watch [秒数] — 低帧率原地实时预览云端浏览器（默认30秒）",
+            "keepawake": "/keepawake [on|off|default] — 常驻在线：不自动休眠，消息秒回",
         }
         cmd_lines = [
             usage_overrides.get(c["command"], f"/{c['command']} — {c['description']}")
@@ -2755,7 +2877,8 @@ class Gateway:
         return None
 
     _PRIVILEGED_COMMANDS = frozenset(
-        {"/sleep", "/cancel", "/stop", "/approvals", "/screen", "/watch", "/main", "/new", "/rename", "/use", "/switch"}
+        {"/sleep", "/cancel", "/stop", "/approvals", "/screen", "/watch", "/main", "/new", "/rename", "/use", "/switch",
+         "/keepawake"}
     )
 
     async def _handle_command(
@@ -2801,7 +2924,9 @@ class Gateway:
             active = await rt.is_service_active()
             ready, name = await rt.sock.probe_ready() if active else (False, None)
             sid = rt.resolve_session_id(chat_id, thread_id) or "main (主对话)"
-            if ready:
+            if ready and rt.keep_awake:
+                status_line = f"🟢 在线 ({name or rt.cfg.name})，常驻在线模式（不会自动休眠）"
+            elif ready:
                 idle_left = max(0, int(rt.cfg.idle_timeout_sec - (time.monotonic() - rt.last_active_at)))
                 status_line = f"🟢 在线 ({name or rt.cfg.name})，空闲约 {idle_left}s 后自动休眠"
             elif active:
@@ -2812,7 +2937,7 @@ class Gateway:
                 f"账号：{rt.cfg.name}\n"
                 f"状态：{status_line}\n"
                 f"当前会话：{sid}\n"
-                f"空闲休眠：{rt.cfg.idle_timeout_sec}s"
+                f"空闲休眠：{'关闭（常驻在线）' if rt.keep_awake else f'{rt.cfg.idle_timeout_sec}s'}"
             )
             await rt.tg.send_message(chat_id, text, reply_to_message_id=reply_to, thread_id=thread_id)
             return True
@@ -2833,6 +2958,50 @@ class Gateway:
                 reply = "⏹ 已取消本次请求（消息尚未提交给 Muse）。"
             await rt.tg.send_message(
                 chat_id, reply, reply_to_message_id=reply_to, thread_id=thread_id
+            )
+            return True
+
+        if base_cmd == "/keepawake":
+            parts = cmd.split()
+            arg = parts[1].strip().lower() if len(parts) > 1 else ""
+            if arg in ("on", "1", "true", "yes"):
+                rt.keep_awake_override = True
+            elif arg in ("off", "0", "false", "no"):
+                rt.keep_awake_override = False
+            elif arg in ("default", "reset", "config"):
+                rt.keep_awake_override = None
+            elif arg:
+                await rt.tg.send_message(
+                    chat_id,
+                    "用法：/keepawake [on|off|default]",
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
+                )
+                return True
+            if arg:
+                rt.keep_awake_retry_at = 0.0
+                rt.keep_awake_failures = 0
+                self._maintain_keep_awake(rt)
+            source = "运行时覆盖" if rt.keep_awake_override is not None else "配置文件 keep_awake"
+            if rt.keep_awake:
+                reply = (
+                    f"⚡ 常驻在线模式：开启（来源：{source}）\n"
+                    "Muse 连接保持预热，不会自动休眠，消息无需等待冷启动。"
+                )
+            else:
+                reply = (
+                    f"💤 常驻在线模式：关闭（来源：{source}）\n"
+                    f"空闲 {rt.cfg.idle_timeout_sec}s 后自动休眠，发消息自动唤醒。"
+                )
+            await rt.tg.send_message(chat_id, reply, reply_to_message_id=reply_to, thread_id=thread_id)
+            return True
+
+        if base_cmd == "/sleep" and rt.keep_awake:
+            await rt.tg.send_message(
+                chat_id,
+                "⚡ 当前为常驻在线模式，不会休眠。先发送 /keepawake off 再 /sleep。",
+                reply_to_message_id=reply_to,
+                thread_id=thread_id,
             )
             return True
 
@@ -4241,6 +4410,13 @@ class Gateway:
             except Exception:
                 log.warning("channel alert relay failed (non-fatal)", exc_info=True)
             for rt in self.runtimes:
+                try:
+                    self._maintain_keep_awake(rt)
+                except Exception:
+                    log.warning("[%s] keep_awake maintenance failed", rt.cfg.name, exc_info=True)
+            for rt in self.runtimes:
+                if rt.keep_awake:
+                    continue
                 if rt.in_flight > 0:
                     continue
                 # A turn the gateway is still tracking counts as activity even if
@@ -4871,6 +5047,13 @@ class Gateway:
             )
             if rt.awake and self._native_approvals_enabled(rt):
                 rt.hub.get(None)
+        for rt in self.runtimes:
+            if rt.keep_awake:
+                log.info("[%s] keep_awake enabled: prewarming Muse connection on startup", rt.cfg.name)
+                try:
+                    self._maintain_keep_awake(rt)
+                except Exception:
+                    log.warning("[%s] keep_awake startup prewarm failed", rt.cfg.name, exc_info=True)
 
         # Recover any native approval rows left in APPROVAL_SUBMITTING by a prior crash
         # immediately on startup so /sleep and card recovery aren't blocked for 5 minutes.
@@ -4940,6 +5123,8 @@ class Gateway:
             t.cancel()
         if handlers:
             await asyncio.gather(*handlers, return_exceptions=True)
+        for rt in self.runtimes:
+            self._release_keep_awake(rt)
         for rt in self.runtimes:
             if rt.hub is not None:
                 await rt.hub.shutdown()

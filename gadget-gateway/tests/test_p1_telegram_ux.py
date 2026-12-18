@@ -308,7 +308,7 @@ class DynamicHelpAndConfigTests(unittest.IsolatedAsyncioTestCase):
                 cmds = [c["command"] for c in gateway._build_bot_commands(rt)]
                 self.assertEqual(
                     cmds,
-                    ["status", "sleep", "cancel", "sessions", "use", "new", "rename", "main"],
+                    ["status", "sleep", "cancel", "sessions", "use", "new", "rename", "main", "keepawake"],
                 )
                 for cmd in ("/start", "/help"):
                     handled = await gateway._handle_command(rt, cmd, 1001, None, 10, sender_user_id=1001)

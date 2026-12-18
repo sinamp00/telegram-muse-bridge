@@ -12,7 +12,7 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**English** · [简体中文](README_ZH.md) · [Mode 2 Deploy Guide](gadget-gateway/DEPLOY.md) · [WeChat Setup](docs/wechat-integration/DEPLOYMENT.md) · [Architecture & Ops](docs/ARCHITECTURE_AND_OPS.md)
+**English** · [简体中文](README_ZH.md) · [فارسی](README_FA.md) · [Mode 2 Deploy Guide](gadget-gateway/DEPLOY.md) · [WeChat Setup](docs/wechat-integration/DEPLOYMENT.md) · [Architecture & Ops](docs/ARCHITECTURE_AND_OPS.md)
 
 </div>
 
@@ -168,6 +168,7 @@ See [`docs/MODE1_IN_VM_GUIDE.md`](docs/MODE1_IN_VM_GUIDE.md) for the complete Mo
 | :--- | :---: | :--- |
 | `/status` | No | Show awake/sleeping state, active session, and idle sleep countdown |
 | `/sleep` | No | Immediately disconnect `musegadget` (blocked safely if a turn or native approval is pending) |
+| `/keepawake [on\|off\|default]` | No | Always-on mode: keep the Muse connection prewarmed and never auto-sleep, so replies start instantly (see `keep_awake`) |
 | `/new` | No | Create a fresh isolated Side Chat (`UUIDv5`) |
 | `/main` | No | Switch back to Muse main chat |
 | `/sessions` | No | List tracked side chats (`/use <n>` to switch, `/rename <n> <name>` to label) |

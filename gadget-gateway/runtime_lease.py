@@ -32,6 +32,9 @@ LEASE_SESSION = "session"
 LEASE_TURN_SUBMIT = "turn_submit"
 LEASE_APPROVAL_PENDING = "approval_pending"
 LEASE_BROWSER_SESSION = "browser_session"
+# Held (with heartbeat) while an account runs in always-on mode; blocks idle sleep
+# from every channel (Telegram gateway and WeChat bridge) that shares this ledger.
+LEASE_KEEP_AWAKE = "keep_awake"
 
 SLEEP_BLOCKING_KINDS: frozenset[str] = frozenset(
     (
@@ -40,6 +43,7 @@ SLEEP_BLOCKING_KINDS: frozenset[str] = frozenset(
         LEASE_SESSION,
         LEASE_APPROVAL_PENDING,
         LEASE_BROWSER_SESSION,
+        LEASE_KEEP_AWAKE,
     )
 )
 WAKE_CONFLICTING_KINDS: frozenset[str] = frozenset((LEASE_SLEEP,))
@@ -52,6 +56,7 @@ DEFAULT_WAKE_LEASE_TTL_SEC = 45.0
 DEFAULT_SLEEP_LEASE_TTL_SEC = 30.0
 DEFAULT_TURN_SUBMIT_LEASE_TTL_SEC = 60.0
 DEFAULT_SESSION_LEASE_TTL_SEC = 90.0
+DEFAULT_KEEP_AWAKE_LEASE_TTL_SEC = 90.0
 
 _SCHEMA_STATEMENTS = (
     """
