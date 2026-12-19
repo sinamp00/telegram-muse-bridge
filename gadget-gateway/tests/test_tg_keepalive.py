@@ -491,7 +491,13 @@ class GatewayShutdownPoolTests(unittest.IsolatedAsyncioTestCase):
             gateway._callback_claim_renewal_loop = _noop  # type: ignore[method-assign]
             gateway._redelivery_loop = _noop  # type: ignore[method-assign]
             gateway._native_approval_card_loop = _noop  # type: ignore[method-assign]
-            await gateway.run()
+            async def _inactive(*_args, **_kwargs) -> bool:
+                return False
+
+            # Keep the test hermetic: run() builds fresh runtimes and would
+            # otherwise shell out to `systemctl is-active` (absent off-systemd).
+            with mock.patch.object(type(rt), "is_service_active", _inactive):
+                await gateway.run()
             self.assertEqual(closed, [1])
 
 
