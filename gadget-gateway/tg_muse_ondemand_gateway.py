@@ -139,6 +139,7 @@ from tg_api import (
     TG_MAX_CHARS,
     TelegramAPIError,
     TelegramClient,
+    backoff_delay,
     TokenRedactingFilter,
     _FENCE_SPLIT_TEXT,
     _HOST_LABEL_RE,
@@ -226,6 +227,11 @@ ON_RECORD_MAX_CONCURRENT = 4      # max concurrent on_record hook subprocesses
 ON_RECORD_MAX_PENDING = 64        # upper bound on queued/running background hook tasks
 KEEP_AWAKE_RETRY_BASE_SEC = 30.0   # first retry delay after a failed always-on prewarm
 KEEP_AWAKE_RETRY_MAX_SEC = 600.0   # cap for the exponential prewarm backoff
+# Telegram polling reconnect policy (jittered exponential backoff).
+POLL_BACKOFF_BASE_SEC = 1.0
+POLL_BACKOFF_MAX_SEC = 30.0
+GETME_BACKOFF_MAX_SEC = 60.0
+POLL_AUTH_FAILURE_DELAY_SEC = 120.0
 
 
 @dataclass
@@ -713,7 +719,8 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         allowed_user_ids=allowed_users,
         allowed_chat_ids=allowed_chats,
         accounts=accounts,
-        poll_timeout_sec=int(raw.get("poll_timeout_sec", 30)),
+        # 0/negative would turn long polling into a tight request loop.
+        poll_timeout_sec=max(1, int(raw.get("poll_timeout_sec", 30))),
         watchdog_interval_sec=int(raw.get("watchdog_interval_sec", 15)),
         state_file=str(raw.get("state_file", "/var/lib/tg-muse-gateway/state.json")),
         turn_db=str(raw.get("turn_db", "/var/lib/tg-muse-gateway/turns.sqlite3")),
@@ -4837,7 +4844,50 @@ class Gateway:
             await self._run_callback_claim(rt, claim, synthetic, upd_id)
         self._confirm_update(rt.cfg.name, upd_id)
 
+    async def _wait_stop(self, delay: float) -> None:
+        """Sleep ``delay`` seconds, returning early as soon as shutdown starts."""
+        if delay <= 0:
+            return
+        try:
+            await asyncio.wait_for(self.stop_event.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
+
+    @staticmethod
+    def _poll_error_delay(exc: BaseException, failures: int, cap: float) -> float:
+        """Jittered exponential delay after a failed Bot API poll, honoring 429."""
+        delay = backoff_delay(failures, base=POLL_BACKOFF_BASE_SEC, cap=cap)
+        status = getattr(exc, "status_code", None)
+        retry_after = getattr(exc, "retry_after", None)
+        if status == 429 and isinstance(retry_after, (int, float)) and retry_after > 0:
+            delay = max(delay, float(retry_after))
+        elif status in (401, 404):
+            # Token revoked/invalid: nothing changes until an operator acts,
+            # so do not hammer the API.
+            delay = max(delay, POLL_AUTH_FAILURE_DELAY_SEC)
+        return delay
+
+    async def _maybe_clear_webhook(self, rt: AccountRuntime, exc: BaseException) -> bool:
+        """Delete a stray webhook that makes every getUpdates answer HTTP 409."""
+        if getattr(exc, "status_code", None) != 409 or "webhook" not in str(exc).lower():
+            return False
+        delete = getattr(rt.tg, "delete_webhook", None)
+        if delete is None:
+            return False
+        log.warning(
+            "[%s] a webhook is set for this bot, which blocks long polling; deleting it "
+            "(pending updates are kept)",
+            rt.cfg.name,
+        )
+        try:
+            await delete(drop_pending_updates=False)
+            return True
+        except Exception as del_exc:
+            log.warning("[%s] deleteWebhook failed: %s", rt.cfg.name, del_exc)
+            return False
+
     async def _poll_account(self, rt: AccountRuntime) -> None:
+        failures = 0
         while not self.stop_event.is_set():
             try:
                 me = await rt.tg.get_me()
@@ -4853,11 +4903,17 @@ class Gateway:
                 )
                 await self._sync_bot_commands(rt)
                 break
+            except asyncio.CancelledError:
+                return
             except Exception as exc:
-                log.warning("[%s] getMe failed, retrying in 5s: %s", rt.cfg.name, exc)
-                await asyncio.sleep(5.0)
+                delay = self._poll_error_delay(exc, failures, GETME_BACKOFF_MAX_SEC)
+                failures += 1
+                log.warning(
+                    "[%s] getMe failed, retrying in %.1fs: %s", rt.cfg.name, delay, exc
+                )
+                await self._wait_stop(delay)
 
-        backoff = 2.0
+        failures = 0
         while not self.stop_event.is_set():
             try:
                 # Poll from the confirmation watermark, never from "the last id we
@@ -4868,7 +4924,7 @@ class Gateway:
                 confirmed = self._confirmed.get(name, 0)
                 offset = confirmed + 1 if confirmed else None
                 updates = await rt.tg.get_updates(offset, self.cfg.poll_timeout_sec)
-                backoff = 2.0
+                failures = 0
                 inflight = self._inflight_updates.setdefault(name, set())
                 done = self._done_updates.setdefault(name, set())
                 retry = self._retry_updates.setdefault(name, {})
@@ -4910,12 +4966,28 @@ class Gateway:
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                log.warning("[%s] getUpdates error (retry in %.0fs): %s", rt.cfg.name, backoff, exc)
-                try:
-                    await asyncio.wait_for(self.stop_event.wait(), timeout=backoff)
-                except asyncio.TimeoutError:
-                    pass
-                backoff = min(backoff * 2, 30.0)
+                # Bounded: a webhook that keeps coming back must not turn into a
+                # tight 409 -> deleteWebhook -> 409 loop.
+                if failures < 3 and await self._maybe_clear_webhook(rt, exc):
+                    failures += 1
+                    continue
+                delay = self._poll_error_delay(exc, failures, POLL_BACKOFF_MAX_SEC)
+                failures += 1
+                if getattr(exc, "status_code", None) == 409:
+                    hint = (
+                        "a webhook keeps being set for this bot"
+                        if "webhook" in str(exc).lower()
+                        else "another process is polling this bot token?"
+                    )
+                    log.error(
+                        "[%s] getUpdates conflict (%s) retry in %.1fs: %s",
+                        rt.cfg.name, hint, delay, exc,
+                    )
+                else:
+                    log.warning(
+                        "[%s] getUpdates error (retry in %.1fs): %s", rt.cfg.name, delay, exc
+                    )
+                await self._wait_stop(delay)
 
     async def _idle_watchdog(self) -> None:
         last_maintenance = 0.0

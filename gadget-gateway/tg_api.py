@@ -14,8 +14,10 @@ import html
 import http.client
 import importlib
 import importlib.util
+import errno
 import json
 import logging
+import random
 import re
 import select
 import socket
@@ -251,6 +253,65 @@ def _is_idempotent_request(req: urllib.request.Request) -> bool:
     path = urllib.parse.urlsplit(req.full_url).path.rstrip("/")
     api_method = path.rsplit("/", 1)[-1]
     return api_method in _IDEMPOTENT_TG_METHODS
+
+
+# Bounded retry policy for transient failures inside ``TelegramClient``.
+RETRY_BASE_DELAY_SEC = 0.5
+RETRY_MAX_DELAY_SEC = 8.0
+# Honor a 429 ``retry_after`` in-line only up to this long; a longer flood wait
+# is raised (with ``retry_after`` set) so the caller can schedule it instead of
+# pinning a worker thread or retrying early and extending the ban.
+MAX_INLINE_RETRY_AFTER_SEC = 30.0
+_RETRYABLE_HTTP_STATUSES = frozenset({500, 502, 503, 504})
+# errnos that can only happen before a single request byte reached the server.
+_PRE_SEND_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "ECONNREFUSED", None),
+        getattr(errno, "ENETUNREACH", None),
+        getattr(errno, "EHOSTUNREACH", None),
+        getattr(errno, "EADDRNOTAVAIL", None),
+        getattr(errno, "ENETDOWN", None),
+    )
+    if code is not None
+)
+
+
+def backoff_delay(
+    attempt: int,
+    *,
+    base: float = RETRY_BASE_DELAY_SEC,
+    cap: float = RETRY_MAX_DELAY_SEC,
+    rng: Any = random.random,
+) -> float:
+    """Exponential backoff with "equal jitter": uniform in [d/2, d], d = base*2**attempt.
+
+    Jitter keeps several bots/processes that lost the network at the same moment
+    from reconnecting in lock-step; the d/2 floor guarantees real spacing.
+    """
+    delay = min(float(cap), float(base) * (2 ** max(0, int(attempt))))
+    return delay / 2.0 + rng() * (delay / 2.0)
+
+
+def is_pre_send_network_error(reason: BaseException | None) -> bool:
+    """True when a connection failure provably happened before any bytes were sent.
+
+    DNS failures and refused/unreachable connects are safe to retry even for
+    non-idempotent methods (``sendMessage``): Telegram never saw the request.
+    """
+    if reason is None:
+        return False
+    if isinstance(reason, urllib.error.URLError) and isinstance(reason.reason, BaseException):
+        reason = reason.reason
+    if isinstance(reason, socket.gaierror):
+        return True
+    if isinstance(reason, ConnectionRefusedError):
+        return True
+    return isinstance(reason, OSError) and getattr(reason, "errno", None) in _PRE_SEND_ERRNOS
+
+
+def _is_loopback_host(host: str) -> bool:
+    return (host or "").lower().strip("[]") in ("127.0.0.1", "localhost", "::1")
 
 
 class _PooledHTTPResponse:
@@ -805,11 +866,16 @@ class TelegramClient:
         self.file_base_url = f"{self.api_base}/file/bot{token}"
         self._https_handler = _KeepAliveHTTPSHandler(context=ssl.create_default_context())
         self._http_handler = _KeepAliveHTTPHandler()
-        self._opener = urllib.request.build_opener(
+        handlers: list[Any] = [
             self._https_handler,
             self._http_handler,
             _NoRedirectHandler(),
-        )
+        ]
+        if _is_loopback_host(urllib.parse.urlsplit(self.api_base).hostname or ""):
+            # A local Bot API server must never be sent through HTTP(S)_PROXY
+            # from the environment: the proxy cannot reach our loopback.
+            handlers.append(urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(*handlers)
         self._draft_unsupported_bot: bool = False
         self._draft_unsupported_chats: set[int] = set()
         self._stream_backoff_until: dict[int, float] = {}
@@ -839,7 +905,12 @@ class TelegramClient:
         url = f"{self.base_url}/{method}"
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         attempts = max(1, int(max_attempts))
+        # getUpdates is retried by the poll loop (which re-derives the offset);
+        # everything else idempotent may be retried here after an ambiguous
+        # network failure or a Telegram 5xx.
+        retry_ambiguous = method in _IDEMPOTENT_TG_METHODS and method != "getUpdates"
         for attempt in range(attempts):
+            more = attempt < attempts - 1
             req = urllib.request.Request(
                 url,
                 data=body,
@@ -880,9 +951,15 @@ class TelegramClient:
                                 retry_after = float(hdr_ra)
                             except ValueError:
                                 pass
-                    if attempt < attempts - 1:
-                        time.sleep(min(retry_after if retry_after is not None else 3.0, 15.0))
+                    wait = retry_after if retry_after is not None else 3.0
+                    if more and wait <= MAX_INLINE_RETRY_AFTER_SEC:
+                        # Sleep the full flood wait: retrying early only earns
+                        # another 429 and can lengthen Telegram's penalty.
+                        time.sleep(max(0.0, wait) + random.random() * 0.25)
                         continue
+                elif exc.code in _RETRYABLE_HTTP_STATUSES and retry_ambiguous and more:
+                    time.sleep(backoff_delay(attempt))
+                    continue
                 raise TelegramAPIError(
                     self._redact(f"Telegram HTTP {exc.code} on {method}: {err_body}"),
                     status_code=exc.code,
@@ -890,11 +967,27 @@ class TelegramClient:
                     method=method,
                 ) from None
             except urllib.error.URLError as exc:
+                if more and (retry_ambiguous or is_pre_send_network_error(exc.reason)):
+                    log.debug(
+                        "Telegram %s transient network error (attempt %d/%d): %s",
+                        method, attempt + 1, attempts, self._redact(str(exc.reason)),
+                    )
+                    time.sleep(backoff_delay(attempt))
+                    continue
                 raise RuntimeError(
                     self._redact(f"Telegram network error on {method}: {exc.reason}")
                 ) from None
             except RuntimeError:
                 raise
+            except (TimeoutError, http.client.IncompleteRead, ConnectionError) as exc:
+                # Raised while reading the response: the request was delivered,
+                # so only idempotent methods may be sent again.
+                if more and retry_ambiguous:
+                    time.sleep(backoff_delay(attempt))
+                    continue
+                raise RuntimeError(
+                    self._redact(f"Telegram API {method} error: {exc}")
+                ) from None
             except Exception as exc:
                 raise RuntimeError(
                     self._redact(f"Telegram API {method} error: {exc}")
@@ -1050,6 +1143,13 @@ class TelegramClient:
     async def get_me(self) -> dict[str, Any]:
         return await self.call("getMe", timeout=15.0)
 
+    async def delete_webhook(self, *, drop_pending_updates: bool = False) -> bool:
+        """Remove an active webhook so getUpdates long polling can work (HTTP 409 otherwise)."""
+        res = await self.call(
+            "deleteWebhook", {"drop_pending_updates": bool(drop_pending_updates)}, timeout=15.0
+        )
+        return bool(res)
+
     async def set_my_commands(self, commands: list[dict[str, str]]) -> bool:
         """Register the bot's native Telegram '/' command menu."""
         res = await self.call("setMyCommands", {"commands": commands}, timeout=15.0)
@@ -1117,18 +1217,30 @@ class TelegramClient:
                         err_body = str(exc.reason or "")
                 finally:
                     exc.close()
-                if exc.code == 429 and attempt < 2:
-                    retry_after = 3
+                retry_after: float | None = None
+                if exc.code == 429:
                     try:
-                        retry_after = int(json.loads(err_body).get("parameters", {}).get("retry_after", 3))
+                        raw_ra = json.loads(err_body).get("parameters", {}).get("retry_after")
+                        if raw_ra is not None:
+                            retry_after = float(raw_ra)
                     except Exception:
                         pass
-                    time.sleep(min(retry_after, 15))
-                    continue
-                raise RuntimeError(
-                    self._redact(f"Telegram HTTP {exc.code} on {method}: {err_body}")
+                    wait = retry_after if retry_after is not None else 3.0
+                    if attempt < 2 and wait <= MAX_INLINE_RETRY_AFTER_SEC:
+                        time.sleep(max(0.0, wait) + random.random() * 0.25)
+                        continue
+                raise TelegramAPIError(
+                    self._redact(f"Telegram HTTP {exc.code} on {method}: {err_body}"),
+                    status_code=exc.code,
+                    retry_after=retry_after,
+                    method=method,
                 ) from None
             except urllib.error.URLError as exc:
+                # Uploads are never idempotent: only retry when the connection
+                # failed before Telegram could have received anything.
+                if attempt < 2 and is_pre_send_network_error(exc.reason):
+                    time.sleep(backoff_delay(attempt))
+                    continue
                 raise RuntimeError(
                     self._redact(f"Telegram network error on {method}: {exc.reason}")
                 ) from None
