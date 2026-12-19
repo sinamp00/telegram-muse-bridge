@@ -178,6 +178,7 @@ class _FakeTelegramMedia:
         thread_id: int | None = None,
         parse_mode: str | None = None,
         reply_markup: dict | None = None,
+        timeout: float = 60.0,
     ) -> dict:
         if self.fail_upload is not None:
             raise self.fail_upload
@@ -189,6 +190,7 @@ class _FakeTelegramMedia:
                 "filename": filename,
                 "content_type": content_type,
                 "caption": caption,
+                "timeout": timeout,
             }
         )
         return {"message_id": self._mid}
@@ -359,6 +361,146 @@ class TurnViewAndDriverMediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("audio_card", joined)
         self.assertIn("secret_field", joined)
         self.assertNotIn("TOP_SECRET_VALUE_999", joined)
+
+    def test_turn_view_extracts_inline_markdown_sandbox_media_safely(self) -> None:
+        view = ledger.TurnView(session_id="s1", channel="telegram")
+        view.acknowledge({"message_id": "u-1"})
+
+        # Shot 01 also arrives via structured delta.presentation -> must dedupe & keep richer metadata
+        view.feed(
+            {
+                "type": "event",
+                "event": "delta.presentation",
+                "seq": 5,
+                "payload": {
+                    "message_id": "p-1",
+                    "reply_to_message_id": "u-1",
+                    "kind": "video",
+                    "data": {
+                        "videos": [
+                            {
+                                "path": "sandbox://workspace/dazhao-ep01-v2/shot_01.mp4",
+                                "mime": "video/mp4",
+                                "byte_len": 4_200_000,
+                                "duration_ms": 5000,
+                                "label": "Shot 01",
+                            }
+                        ]
+                    },
+                },
+            }
+        )
+
+        # Partial delta.text_append (done=False) must NOT prematurely extract links
+        partial_events = view.feed(
+            {
+                "type": "event",
+                "event": "delta.text_append",
+                "seq": 6,
+                "payload": {
+                    "message_id": "m-md",
+                    "reply_to_message_id": "u-1",
+                    "role": "assistant",
+                    "text": "![Shot 02](sandbox://workspace/dazhao-ep01-v2/shot_02.mp4)",
+                },
+            }
+        )
+        self.assertFalse(any(k == "media" for k, _ in partial_events))
+
+        lines = ["全 18 镜原片："]
+        for idx in range(1, 19):
+            lines.append(f"![Shot {idx:02d}](sandbox://workspace/dazhao-ep01-v2/shot_{idx:02d}.mp4)")
+        lines.extend(
+            [
+                # Optional Markdown title syntax & balanced parens in filename
+                '![封面](sandbox://workspace/dazhao-ep01-v2/cover.png "Cover Title")',
+                "![截图](sandbox://workspace/dazhao-ep01-v2/screenshot (1).png)",
+                # Inline unclosed triple backtick must NOT swallow later visual embeds
+                "Tip: use ```python in markdown. Preview: ![Chart](sandbox://workspace/dazhao-ep01-v2/chart.jpg)",
+                # Must be ignored: non-visual arbitrary files (.pdf/.txt/.sqlite), inline code, fenced code, non-embed link, unsafe paths
+                "![脚本](sandbox://workspace/dazhao-ep01-v2/script.pdf)",
+                "![私密笔记](sandbox://workspace/private_notes.txt)",
+                "![数据库](sandbox://workspace/app.sqlite)",
+                "示例：`![InlineCode](sandbox://workspace/dazhao-ep01-v2/inline.mp4)`",
+                "```markdown\n![FencedCode](sandbox://workspace/dazhao-ep01-v2/fenced.mp4)\n```",
+                "[PlainLink](sandbox://workspace/dazhao-ep01-v2/plain.mp4)",
+                "![Secret](sandbox://workspace/.ssh/id_rsa)",
+                "![Traversal](sandbox://workspace/../etc/passwd)",
+            ]
+        )
+        done_events = view.feed(
+            {
+                "type": "event",
+                "event": "delta.message_done",
+                "seq": 7,
+                "payload": {
+                    "message_id": "m-md",
+                    "reply_to_message_id": "u-1",
+                    "role": "assistant",
+                    "display_text": "\n".join(lines),
+                },
+            }
+        )
+        # 17 new shots (shot_02..18) + cover.png + screenshot (1).png + chart.jpg = 20 new media events; total 21 attachments
+        media_events = [v for k, v in done_events if k == "media"]
+        self.assertEqual(len(media_events), 20)
+        all_atts = list(view.media_attachments.values())
+        self.assertEqual(len(all_atts), 21)
+
+        by_name = {a.filename: a for a in all_atts}
+        # Shot 01 preserved richer delta.presentation metadata and was NOT duplicated
+        self.assertEqual(by_name["shot_01.mp4"].byte_len, 4_200_000)
+        self.assertEqual(by_name["shot_01.mp4"].duration_ms, 5000)
+        self.assertEqual(by_name["shot_18.mp4"].kind, "video")
+        self.assertEqual(by_name["shot_18.mp4"].mime, "video/mp4")
+        self.assertEqual(by_name["shot_18.mp4"].label, "Shot 18")
+        self.assertEqual(by_name["cover.png"].kind, "image")
+        self.assertEqual(by_name["cover.png"].mime, "image/png")
+        self.assertEqual(by_name["screenshot (1).png"].kind, "image")
+        self.assertEqual(by_name["chart.jpg"].kind, "image")
+        for forbidden in (
+            "script.pdf", "private_notes.txt", "app.sqlite",
+            "inline.mp4", "fenced.mp4", "plain.mp4", "id_rsa", "passwd",
+        ):
+            self.assertNotIn(forbidden, by_name)
+
+        # Group chats (allow_inline_markdown_media=False) must NOT extract inline Markdown embeds
+        group_view = ledger.TurnView(
+            session_id="g1", channel="telegram", allow_inline_markdown_media=False
+        )
+        group_view.acknowledge({"message_id": "u-g1"})
+        g_events = group_view.feed(
+            {
+                "type": "event",
+                "event": "delta.message_done",
+                "seq": 1,
+                "payload": {
+                    "message_id": "m-g1",
+                    "reply_to_message_id": "u-g1",
+                    "role": "assistant",
+                    "display_text": "![Shot](sandbox://workspace/dazhao-ep01-v2/shot_01.mp4)",
+                },
+            }
+        )
+        self.assertFalse(any(k == "media" for k, _ in g_events))
+        self.assertEqual(len(group_view.media_attachments), 0)
+
+        # Duplicate message_done is idempotent (no duplicate media)
+        dup_events = view.feed(
+            {
+                "type": "event",
+                "event": "delta.message_done",
+                "seq": 8,
+                "payload": {
+                    "message_id": "m-md",
+                    "reply_to_message_id": "u-1",
+                    "role": "assistant",
+                    "display_text": "\n".join(lines),
+                },
+            }
+        )
+        self.assertFalse(any(k == "media" for k, _ in dup_events))
+        self.assertEqual(len(view.media_attachments), 21)
 
     async def test_turn_driver_delivers_media_idempotently_and_falls_back(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -775,6 +917,43 @@ class TelegramSendVideoAndGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("publish-pack.md", tg_on.messages[1]["text"])
             gateway_on.store.close()
 
+    def test_telegram_default_max_cloud_media_bytes_is_49_mib(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_path = tmp_path / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "allowed_user_ids": [1001],
+                        "state_file": str(tmp_path / "state.json"),
+                        "inbox_dir": str(tmp_path / "inbox"),
+                        "turn_db": str(tmp_path / "turns.sqlite3"),
+                        "accounts": [
+                            {
+                                "name": "duoji",
+                                "bot_token": "123456:FAKE_TOKEN_FOR_TEST",
+                                "socket_path": str(tmp_path / "muse.sock"),
+                                "systemd_unit": "musegadget@duoji.service",
+                                "web_wake_profile": "muse-wake-duoji",
+                                "web_wake_vm_sha256": "a" * 64,
+                                "enable_cloud_media_forwarding": True,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg_path.chmod(0o600)
+            cfg = gw.load_config(cfg_path)
+            self.assertEqual(cfg.max_cloud_media_bytes, 49 * 1024 * 1024)
+
+            # Values above 49 MiB are clamped down to 49 MiB
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            raw["max_cloud_media_bytes"] = 80 * 1024 * 1024
+            cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+            cfg2 = gw.load_config(cfg_path)
+            self.assertEqual(cfg2.max_cloud_media_bytes, 49 * 1024 * 1024)
+
 
 class WebControlPolicyCloudMediaTests(unittest.TestCase):
     def test_cloud_media_forwarding_triggers_web_control_policy(self) -> None:
@@ -1045,6 +1224,83 @@ class ResumableWorkspaceFileFetchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meta3["attempts"], 2)
         self.assertGreaterEqual(meta3["bytes_received"], 512)
         self.assertEqual(raw3, b"")
+
+    async def test_weak_etag_omits_if_range_and_reconnect_retries_ws_close(self) -> None:
+        import muse_web_control as mwc
+
+        class _FakeConnectionClosed(Exception):
+            pass
+
+        full = b"Z" * 4096
+        recorded: list[dict[str, str]] = []
+        call_idx = 0
+
+        class _Sess:
+            def __init__(self, stream: _FakeNoiseStream) -> None:
+                self._s = stream
+
+            def stream_http(self, _m: str, _p: str, **kw):
+                hdrs = {}
+                for h in kw.get("headers") or ():
+                    k = getattr(h, "key", None) or h[0]
+                    v = getattr(h, "value", None) or h[1]
+                    hdrs[str(k).lower()] = str(v)
+                recorded.append(hdrs)
+                return self._s
+
+        async def _open(_vm_id, _vm_name, _tok):
+            nonlocal call_idx
+            call_idx += 1
+            if call_idx == 1:
+                return (
+                    _Sess(
+                        _FakeNoiseStream(
+                            status=200,
+                            headers={
+                                "Accept-Ranges": "bytes",
+                                "ETag": 'W/"weak-1"',
+                                "Content-Length": str(len(full)),
+                            },
+                            chunks=[full[:1024]],
+                            error_after_chunks=ConnectionError("drop"),
+                        )
+                    ),
+                    asyncio.Event(),
+                    None,
+                )
+            if call_idx == 2:
+                raise _FakeConnectionClosed("ws closed during reconnect")
+            return (
+                _Sess(
+                    _FakeNoiseStream(
+                        status=206,
+                        headers={
+                            "Accept-Ranges": "bytes",
+                            "ETag": 'W/"weak-1"',
+                            "Content-Range": f"bytes 1024-{len(full) - 1}/{len(full)}",
+                        },
+                        chunks=[full[1024:]],
+                    )
+                ),
+                asyncio.Event(),
+                None,
+            )
+
+        sess_ok = AsyncMock(
+            return_value={"ok": True, "vm_id": "v", "vm_name": "n", "vm_state": "RUNNING", "token": "t"}
+        )
+        with (
+            patch.object(mwc, "_fetch_web_session", sess_ok),
+            patch.object(mwc, "_open_noise_session", side_effect=_open),
+            patch.object(mwc, "_close_noise_session", new=AsyncMock()),
+            patch.object(mwc.asyncio, "sleep", new=AsyncMock()),
+        ):
+            meta, raw = await mwc.cmd_fetch_workspace_file(
+                "a" * 64, "sandbox://workspace/weak.mp4", max_bytes=16384, max_retries=3
+            )
+        self.assertTrue(meta["ok"], meta)
+        self.assertEqual(raw, full)
+        self.assertEqual(recorded[1], {"range": "bytes=1024-"})  # NO weak If-Range!
 
 
 if __name__ == "__main__":

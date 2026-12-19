@@ -92,7 +92,23 @@ APPROVAL_EVENTS = ("approvals.snapshot",)
 PRESENTATION_EVENTS = ("delta.presentation",)
 RENDERABLE_PRESENTATION_KINDS = frozenset(("external_link", "file_link", "download_link", "link"))
 MEDIA_PRESENTATION_KINDS = frozenset(("video", "image", "file"))
-MAX_MEDIA_ATTACHMENTS_PER_TURN = 16
+MAX_MEDIA_ATTACHMENTS_PER_TURN = 24
+_MARKDOWN_FENCE_RE = re.compile(
+    r"(?m)^[ \t]*(```|~~~)[^\n]*\n[\s\S]*?(?:^[ \t]*\1[ \t]*$|\Z)"
+)
+_MARKDOWN_INLINE_CODE_RE = re.compile(r"(`+)[^\n]*?\1")
+_MEDIA_SUFFIX_KIND_MIME: dict[str, tuple[str, str]] = {
+    ".mp4": ("video", "video/mp4"),
+    ".mov": ("video", "video/quicktime"),
+    ".webm": ("video", "video/webm"),
+    ".m4v": ("video", "video/x-m4v"),
+    ".mkv": ("video", "video/x-matroska"),
+    ".jpg": ("image", "image/jpeg"),
+    ".jpeg": ("image", "image/jpeg"),
+    ".png": ("image", "image/png"),
+    ".gif": ("image", "image/gif"),
+    ".webp": ("image", "image/webp"),
+}
 _SENSITIVE_WORKSPACE_SEGMENTS = frozenset((
     ".ssh", ".aws", ".gnupg", ".config", ".git", ".kube", ".docker",
     ".npmrc", ".netrc", ".pypirc", "credentials.json", "cookies.json",
@@ -202,6 +218,89 @@ def validate_workspace_sandbox_path(sandbox_path: str) -> tuple[str, str, str]:
     return normalized, encoded_http, filename
 
 
+def _strip_markdown_code(text: str) -> str:
+    """Remove fenced and inline Markdown code spans before extracting media embeds."""
+    cleaned = _MARKDOWN_FENCE_RE.sub("", text)
+    return _MARKDOWN_INLINE_CODE_RE.sub("", cleaned)
+
+
+def _iter_markdown_sandbox_embeds(text: str) -> Iterable[tuple[str, str]]:
+    """Linear-time parser for ``![label](sandbox://workspace/... ["title"])`` embeds.
+
+    Supports balanced parentheses in filenames (e.g. ``screenshot (1).png``) and
+    optional quoted Markdown titles while rejecting newlines and angle brackets.
+    """
+    n = len(text)
+    pos = 0
+    prefix = "sandbox://workspace/"
+    while pos < n:
+        idx = text.find("![", pos)
+        if idx < 0:
+            break
+        rb = text.find("]", idx + 2)
+        if rb < 0 or rb - (idx + 2) > 200 or "\n" in text[idx + 2:rb]:
+            pos = idx + 2
+            continue
+        if rb + 1 >= n or text[rb + 1] != "(":
+            pos = rb + 1
+            continue
+        label = text[idx + 2:rb].strip()
+        j = rb + 2
+        while j < n and text[j] in (" ", "\t"):
+            j += 1
+        if not text.startswith(prefix, j):
+            pos = rb + 2
+            continue
+        # Scan URL until matching closing ')' or whitespace + quoted title
+        url_start = j
+        depth = 0
+        url_end = -1
+        close_pos = -1
+        while j < n and (j - url_start) <= 480:
+            ch = text[j]
+            if ch in ("\r", "\n", "<", ">"):
+                break
+            if ch == "(":
+                depth += 1
+                j += 1
+                continue
+            if ch == ")":
+                if depth == 0:
+                    url_end = j
+                    close_pos = j + 1
+                    break
+                depth -= 1
+                j += 1
+                continue
+            if ch in ('"', "'") and j > url_start and text[j - 1] in (" ", "\t"):
+                # Optional Markdown title: scan to matching quote then optional spaces + ')'
+                quote = ch
+                k = j + 1
+                while k < n and text[k] not in (quote, "\r", "\n") and (k - j) <= 256:
+                    k += 1
+                if k < n and text[k] == quote:
+                    m = k + 1
+                    while m < n and text[m] in (" ", "\t"):
+                        m += 1
+                    if m < n and text[m] == ")":
+                        url_end = j
+                        close_pos = m + 1
+                break
+            j += 1
+        if url_end > url_start and close_pos > url_end:
+            raw_path = text[url_start:url_end].strip()
+            if raw_path.startswith(prefix) and len(raw_path) > len(prefix):
+                yield label, raw_path
+            pos = close_pos
+        else:
+            pos = rb + 2
+
+
+def _infer_visual_media_kind_and_mime(filename: str) -> tuple[str, str] | None:
+    """Only allow visual media extensions for inline Markdown embeds (no arbitrary files)."""
+    return _MEDIA_SUFFIX_KIND_MIME.get(Path(filename).suffix.lower())
+
+
 def _format_human_bytes(num_bytes: int) -> str:
     if num_bytes <= 0:
         return ""
@@ -289,9 +388,16 @@ class TurnView:
     by parent binding, exactly like ``MuseTurn._message`` does.
     """
 
-    def __init__(self, session_id: str | None, *, channel: str = "telegram") -> None:
+    def __init__(
+        self,
+        session_id: str | None,
+        *,
+        channel: str = "telegram",
+        allow_inline_markdown_media: bool = True,
+    ) -> None:
         self.session_id = session_id
         self.channel = channel
+        self.allow_inline_markdown_media = bool(allow_inline_markdown_media)
         self.user_ids: set[str] = set()
         self.acknowledged = False
         self.pending: list[dict[str, Any]] = []
@@ -572,7 +678,55 @@ class TurnView:
         self.seen_message_ids.add(message_id)
         self.last_activity = time.monotonic()
         self.changed.set()
-        return [("reply", reply)]
+        out: list[tuple] = [("reply", reply)]
+        if done and self.allow_inline_markdown_media and "sandbox://workspace/" in text:
+            out.extend(self._extract_markdown_media(message_id, text))
+        return out
+
+    def _extract_markdown_media(self, message_id: str, text: str) -> list[tuple]:
+        """Extract inline ``![label](sandbox://workspace/...)`` visual embeds from finalized text."""
+        scrubbed = _strip_markdown_code(text)
+        if "sandbox://workspace/" not in scrubbed:
+            return []
+        existing_paths = {att.sandbox_path for att in self.media_attachments.values()}
+        out: list[tuple] = []
+        for raw_label, raw_path in _iter_markdown_sandbox_embeds(scrubbed):
+            try:
+                norm_path, _http_path, filename = validate_workspace_sandbox_path(raw_path)
+            except ValueError:
+                log.info("Skipping unsafe inline Markdown workspace media path")
+                continue
+            if norm_path in existing_paths:
+                continue
+            inferred = _infer_visual_media_kind_and_mime(filename)
+            if inferred is None:
+                continue
+            kind, mime = inferred
+            path_hash = hashlib.sha256(norm_path.encode("utf-8")).hexdigest()[:12]
+            media_id = f"media:{message_id}:md:{kind}:{path_hash}"
+            if media_id in self.media_attachments:
+                continue
+            if len(self.media_attachments) >= MAX_MEDIA_ATTACHMENTS_PER_TURN:
+                log.warning(
+                    "Muse returned >%d media attachments for one turn; ignoring %s",
+                    MAX_MEDIA_ATTACHMENTS_PER_TURN,
+                    media_id,
+                )
+                break
+            att = MediaAttachment(
+                media_id=media_id,
+                kind=kind,
+                sandbox_path=norm_path,
+                filename=strip_controls(filename)[:200],
+                mime=mime[:120],
+                byte_len=0,
+                label=strip_controls(raw_label)[:200],
+            )
+            self.media_attachments[media_id] = att
+            self.seen_message_ids.add(media_id)
+            existing_paths.add(norm_path)
+            out.append(("media", att.as_safe_dict()))
+        return out
 
     def _presentation(self, event: dict, payload: dict) -> list[tuple]:
         """Convert Muse presentation cards (links + cloud video/image/file attachments)."""
@@ -707,6 +861,8 @@ class TurnView:
             path_hash = hashlib.sha256(norm_path.encode("utf-8")).hexdigest()[:12]
             media_id = f"{base_key}:{kind}:{path_hash}"
             if media_id in self.media_attachments:
+                continue
+            if any(existing.sandbox_path == norm_path for existing in self.media_attachments.values()):
                 continue
             if len(self.media_attachments) >= MAX_MEDIA_ATTACHMENTS_PER_TURN:
                 log.warning(

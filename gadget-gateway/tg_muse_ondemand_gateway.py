@@ -70,7 +70,6 @@ from muse_native_approvals import (
 )
 from muse_turn_driver import TurnDriver
 from muse_web_bridge import (
-    DEFAULT_WORKSPACE_FILE_MAX_BYTES,
     HARD_WORKSPACE_FILE_MAX_BYTES,
     capture_browser_screenshot,
     fetch_workspace_file,
@@ -162,6 +161,7 @@ from tg_api import (
 log = logging.getLogger("tg_muse_gateway")
 
 MAX_INBOX_BYTES = 20 * 1024 * 1024  # Telegram Bot API getFile hard limit
+DEFAULT_TG_CLOUD_MEDIA_MAX_BYTES = min(HARD_WORKSPACE_FILE_MAX_BYTES, 49 * 1024 * 1024)
 DEFAULT_INBOX_ACCOUNT_QUOTA_BYTES = 200 * 1024 * 1024
 DEFAULT_INBOX_GLOBAL_QUOTA_BYTES = 1024 * 1024 * 1024
 DEFAULT_INBOX_DIR = "/var/lib/tg-muse-inbox"
@@ -220,6 +220,10 @@ WAKE_PROGRESS_SEC = 30.0        # how often the wake notice is refreshed while w
 CALLBACK_CLAIM_RENEW_SEC = 60.0  # independent of slow Telegram redelivery batches
 WAKE_FAST_POLL_SEC = 0.2          # socket probe interval right after starting the unit
 WAKE_FAST_POLL_WINDOW_SEC = 20.0  # fast polling window before falling back to 1s
+ON_RECORD_TIMEOUT_SEC = 20.0      # per-invocation cap for hooks.on_record_script
+ON_RECORD_DRAIN_SEC = 25.0        # shutdown grace for in-flight on_record hooks
+ON_RECORD_MAX_CONCURRENT = 4      # max concurrent on_record hook subprocesses
+ON_RECORD_MAX_PENDING = 64        # upper bound on queued/running background hook tasks
 KEEP_AWAKE_RETRY_BASE_SEC = 30.0   # first retry delay after a failed always-on prewarm
 KEEP_AWAKE_RETRY_MAX_SEC = 600.0   # cap for the exponential prewarm backoff
 
@@ -298,7 +302,7 @@ class GatewayConfig:
     enable_browser_screenshots: bool = False
     enable_live_browser_preview: bool = False
     enable_cloud_media_forwarding: bool = False
-    max_cloud_media_bytes: int = DEFAULT_WORKSPACE_FILE_MAX_BYTES
+    max_cloud_media_bytes: int = DEFAULT_TG_CLOUD_MEDIA_MAX_BYTES
     live_preview_interval_sec: float = 5.0
     live_preview_max_duration_sec: int = 60
     web_control_python: str | None = None
@@ -450,7 +454,7 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
     global_enable_cloud_media = raw_global_cloud_media
     raw_max_cloud_media = raw.get(
         "max_cloud_media_bytes",
-        defaults.get("max_cloud_media_bytes", DEFAULT_WORKSPACE_FILE_MAX_BYTES),
+        defaults.get("max_cloud_media_bytes", DEFAULT_TG_CLOUD_MEDIA_MAX_BYTES),
     )
     if isinstance(raw_max_cloud_media, bool):
         raise ValueError("max_cloud_media_bytes must be a positive integer")
@@ -1475,6 +1479,9 @@ class Gateway:
         self.session_locks: dict[str, asyncio.Lock] = {}
         self._callback_claims: dict[tuple[str, str], str] = {}
         self._handler_tasks: set[asyncio.Task] = set()
+        # Fire-and-forget work (e.g. on_record hooks) that must outlive its caller.
+        self._background_tasks: set[asyncio.Task] = set()
+        self._on_record_sem: asyncio.Semaphore | None = None
         self._active_watches: dict[tuple[str, int, int | None], dict[str, Any]] = {}
         self._watch_tokens: dict[str, tuple[str, int, int | None]] = {}
         self._active_turns: dict[tuple[str, int, int | None], dict[str, Any]] = {}
@@ -2235,7 +2242,7 @@ class Gateway:
             )
             return True
 
-        max_bytes = int(getattr(self.cfg, "max_cloud_media_bytes", DEFAULT_WORKSPACE_FILE_MAX_BYTES))
+        max_bytes = int(getattr(self.cfg, "max_cloud_media_bytes", DEFAULT_TG_CLOUD_MEDIA_MAX_BYTES))
         if att.byte_len > max_bytes:
             limit_mb = max(1, max_bytes // (1024 * 1024))
             await rt.tg.send_message(
@@ -2320,6 +2327,7 @@ class Gateway:
                             caption=caption,
                             reply_to_message_id=reply_to,
                             thread_id=thread_id,
+                            timeout=120.0,
                         )
                     else:
                         raise
@@ -2357,6 +2365,7 @@ class Gateway:
                             caption=caption,
                             reply_to_message_id=reply_to,
                             thread_id=thread_id,
+                            timeout=120.0,
                         )
                     else:
                         raise
@@ -2369,6 +2378,7 @@ class Gateway:
                     caption=caption,
                     reply_to_message_id=reply_to,
                     thread_id=thread_id,
+                    timeout=120.0,
                 )
             return True
         except Exception as exc:
@@ -3025,6 +3035,7 @@ class Gateway:
         script = self.cfg.on_record_script
         if not script or not Path(script).is_file():
             return
+        proc: asyncio.subprocess.Process | None = None
         event = {
             "agent_name": rt.cfg.name,
             "chat_id": chat_id,
@@ -3038,21 +3049,85 @@ class Gateway:
             },
         }
         try:
+            subproc_kw: dict[str, Any] = {
+                "stdin": asyncio.subprocess.PIPE,
+                "stdout": asyncio.subprocess.DEVNULL,
+                "stderr": asyncio.subprocess.PIPE,
+            }
+            if os.name == "posix":
+                subproc_kw["start_new_session"] = True
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
                 script,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
+                **subproc_kw,
             )
             _, stderr = await asyncio.wait_for(
                 proc.communicate(json.dumps(event, ensure_ascii=False).encode("utf-8")),
-                timeout=20.0,
+                timeout=ON_RECORD_TIMEOUT_SEC,
             )
             if proc.returncode != 0:
                 log.warning("[%s] on_record_script rc=%d: %s", rt.cfg.name, proc.returncode, stderr.decode("utf-8", "replace")[:200])
-        except Exception as exc:
-            log.warning("[%s] on_record_script failed: %s", rt.cfg.name, exc)
+        except BaseException as exc:
+            # A hung or interrupted hook (and any grandchild processes it spawned)
+            # must never be left running as an orphan.
+            if proc is not None and proc.returncode is None:
+                killed = False
+                if os.name == "posix" and getattr(proc, "pid", None):
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        killed = True
+                    except ProcessLookupError:
+                        killed = True
+                    except OSError:
+                        killed = False
+                if not killed:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except BaseException:
+                    pass
+            if not isinstance(exc, Exception):
+                raise
+            log.warning("[%s] on_record_script failed: %s", rt.cfg.name, str(exc) or type(exc).__name__)
+
+    def _schedule_on_record(
+        self,
+        rt: AccountRuntime,
+        chat_id: int,
+        thread_id: int | None,
+        source_message_id: int,
+        records: Iterable[tuple[str, str]],
+    ) -> asyncio.Task[None] | None:
+        """Run on_record hooks in the background, in order, with a strong task reference.
+
+        Records of one turn run sequentially so the external store always sees the
+        user message before the assistant reply. Concurrency and pending queue depth
+        are bounded so a stalled external hook cannot grow tasks unboundedly.
+        """
+        if len(self._background_tasks) >= ON_RECORD_MAX_PENDING:
+            log.warning(
+                "[%s] Dropping on_record hook task: pending queue limit (%d) reached",
+                rt.cfg.name,
+                ON_RECORD_MAX_PENDING,
+            )
+            return None
+        items = tuple(records)
+        if self._on_record_sem is None:
+            self._on_record_sem = asyncio.Semaphore(ON_RECORD_MAX_CONCURRENT)
+        sem = self._on_record_sem
+
+        async def _run() -> None:
+            async with sem:
+                for role, text in items:
+                    await self._fire_on_record_hook(rt, chat_id, thread_id, source_message_id, role, text)
+
+        task = asyncio.create_task(_run())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
 
     def _inbox_dir_for(self, rt: AccountRuntime) -> Path:
         root = Path(self.cfg.inbox_dir)
@@ -4221,7 +4296,10 @@ class Gateway:
                             # The request is now on disk: a crash from here on is handled
                             # by _resume_open_turns(), so Telegram may forget the update.
                             self._confirm_update(rt.cfg.name, upd_id)
-                            view = TurnView(session_id)
+                            view = TurnView(
+                                session_id,
+                                allow_inline_markdown_media=(int(chat_id) > 0),
+                            )
                             cancel_cb_data = (
                                 f"tc:{turn_entry['token']}" if turn_entry is not None else None
                             )
@@ -4323,13 +4401,9 @@ class Gateway:
                              len(reply_text), view.task_result or "")
 
                     if self.cfg.on_record_script and reply_text.strip():
-                        asyncio.create_task(
-                            self._fire_on_record_hook(rt, chat_id, thread_id, msg_id, "user", cleaned_text)
-                        )
-                        asyncio.create_task(
-                            self._fire_on_record_hook(
-                                rt, chat_id, thread_id, msg_id, "assistant", reply_text
-                            )
+                        self._schedule_on_record(
+                            rt, chat_id, thread_id, msg_id,
+                            (("user", cleaned_text), ("assistant", reply_text)),
                         )
             except StaleCallbackClaim:
                 return  # another worker has already recovered this lease
@@ -4960,7 +5034,11 @@ class Gateway:
                 status_msg_id = meta.get("status_msg_id")
             except Exception:
                 pass
-            view = TurnView(row.get("session_id"), channel="telegram")
+            view = TurnView(
+                row.get("session_id"),
+                channel="telegram",
+                allow_inline_markdown_media=(chat_id is not None and int(chat_id) > 0),
+            )
             resumed_entry = (
                 self._register_active_turn(
                     rt, int(chat_id), thread_id, row.get("session_id"), submitted=True
@@ -5605,6 +5683,15 @@ class Gateway:
                 t.cancel()
             if handlers:
                 await asyncio.gather(*handlers, return_exceptions=True)
+            # Give background hooks a bounded chance to finish (each hook is
+            # already capped at 20s), then cancel; cancellation kills the child.
+            background = list(self._background_tasks)
+            if background:
+                _done, pending = await asyncio.wait(background, timeout=ON_RECORD_DRAIN_SEC)
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
             for rt in self.runtimes:
                 await self._release_keep_awake(rt)
             for rt in self.runtimes:
