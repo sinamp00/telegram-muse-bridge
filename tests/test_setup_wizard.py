@@ -331,6 +331,18 @@ class SetupWizardSecurityAndValidationTests(unittest.TestCase):
             ("muse-wake-demo", _VALID_SHA256),
         )
 
+    def test_keep_awake_flag_is_written_to_config(self) -> None:
+        base = dict(account_name="demo", bot_token=_FAKE_TOKEN, allowed_user_ids=[123456789])
+        self.assertFalse(setup_wizard.build_tg_config(**base)["defaults"]["keep_awake"])
+        self.assertTrue(setup_wizard.build_tg_config(**base, keep_awake=True)["defaults"]["keep_awake"])
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            cfg_path.write_text(
+                json.dumps(setup_wizard.build_tg_config(**base, keep_awake=True)), encoding="utf-8"
+            )
+            loaded = tg_gw.load_config(cfg_path, check_permissions=False)
+            self.assertTrue(loaded.accounts[0].keep_awake)
+
     def test_plaintext_bot_token_cli_flag_not_accepted(self) -> None:
         parser = setup_wizard.build_arg_parser()
         stderr_buf = io.StringIO()

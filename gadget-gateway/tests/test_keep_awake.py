@@ -252,5 +252,37 @@ class KeepAwakeRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 gateway.lease_store.close()
 
 
+class PingCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ping_reports_latency_without_waking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway, rt, tg = _make_gateway(Path(tmp))
+            woke: list[int] = []
+
+            async def get_me() -> dict:
+                return {"id": 1, "username": "demo_bot"}
+
+            async def inactive() -> bool:
+                return False
+
+            async def ensure_awake() -> tuple[bool, bool]:
+                woke.append(1)
+                return True, True
+
+            tg.get_me = get_me  # type: ignore[attr-defined]
+            rt.is_service_active = inactive  # type: ignore[method-assign]
+            rt.ensure_awake = ensure_awake  # type: ignore[method-assign]
+            try:
+                handled = await gateway._handle_command(rt, "/ping", 1001, None, 1, sender_user_id=1001)
+                self.assertTrue(handled)
+                text = tg.sent_messages[-1]["text"]
+                self.assertIn("Pong", text)
+                self.assertIn("ms", text)
+                self.assertIn("已休眠", text)
+                self.assertEqual(woke, [])
+            finally:
+                gateway.store.close()
+                gateway.lease_store.close()
+
+
 if __name__ == "__main__":
     unittest.main()
