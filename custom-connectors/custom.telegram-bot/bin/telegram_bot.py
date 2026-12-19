@@ -10,9 +10,12 @@ import fcntl
 import html
 import json
 import mimetypes
+import errno
 import os
+import random
 import re
 import secrets
+import socket
 import sys
 import time
 import urllib.error
@@ -36,6 +39,69 @@ MAX_UPLOAD_BYTES = 45 * 1024 * 1024
 # Retry policy for transient network errors and HTTP 429 rate limits.
 MAX_RETRIES = 3
 MAX_RETRY_AFTER_SECS = 30
+# Default socket timeout for Bot API calls; getUpdates gets its long-poll
+# timeout plus this slack so the socket never expires before Telegram answers.
+DEFAULT_CALL_TIMEOUT_SECS = 35
+LONG_POLL_SLACK_SECS = 10
+
+# Methods that are safe to send again after an ambiguous failure (timeout or
+# reset after the request may already have reached Telegram). Anything else
+# (sendMessage, sendPhoto, ...) is only retried when the connection failed
+# before a single byte was sent, so a retry can never double-deliver.
+IDEMPOTENT_METHODS = frozenset(
+    {
+        "getMe",
+        "getUpdates",
+        "getFile",
+        "getChat",
+        "getChatMember",
+        "getChatAdministrators",
+        "setMyCommands",
+        "sendChatAction",
+        "editMessageText",
+        "editMessageCaption",
+        "editMessageReplyMarkup",
+        "deleteMessage",
+        "answerCallbackQuery",
+    }
+)
+_PRE_SEND_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "ECONNREFUSED", None),
+        getattr(errno, "ENETUNREACH", None),
+        getattr(errno, "EHOSTUNREACH", None),
+        getattr(errno, "EADDRNOTAVAIL", None),
+        getattr(errno, "ENETDOWN", None),
+    )
+    if code is not None
+)
+
+
+def _backoff(attempt):
+    """Exponential backoff with jitter: uniform in [d/2, d], d = 2**attempt."""
+    delay = float(2 ** attempt)
+    return delay / 2.0 + random.random() * delay / 2.0
+
+
+def _is_pre_send_error(exc):
+    """True when the request provably never left this machine (DNS / connect refused)."""
+    reason = exc
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException):
+        reason = exc.reason
+    if isinstance(reason, (socket.gaierror, ConnectionRefusedError)):
+        return True
+    return isinstance(reason, OSError) and getattr(reason, "errno", None) in _PRE_SEND_ERRNOS
+
+
+def _call_timeout(method, payload):
+    if method == "getUpdates" and isinstance(payload, dict):
+        try:
+            poll = max(0, int(payload.get("timeout") or 0))
+        except (TypeError, ValueError):
+            poll = 0
+        return max(DEFAULT_CALL_TIMEOUT_SECS, poll + LONG_POLL_SLACK_SECS)
+    return DEFAULT_CALL_TIMEOUT_SECS
 
 # Idempotent sends: a local ledger of (chat_id, idempotency_key) -> sent
 # message_ids. A repeat send with the same key within 24h returns the stored
@@ -282,12 +348,14 @@ def call(method, payload=None, retries=None):
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
 
+    socket_timeout = _call_timeout(method, payload)
+    ambiguous_ok = method in IDEMPOTENT_METHODS
     attempt = 0
     while True:
         request = urllib.request.Request(url, data=data, headers=headers)
         try:
             with urllib.request.build_opener(NoRedirect()).open(
-                request, timeout=35
+                request, timeout=socket_timeout
             ) as resp:
                 return read_json_response(resp)
         except urllib.error.HTTPError as exc:
@@ -307,15 +375,15 @@ def call(method, payload=None, retries=None):
                 attempt += 1
                 continue
             if exc.code >= 500 and attempt < retries:
-                time.sleep(2 ** attempt)
+                time.sleep(_backoff(attempt))
                 attempt += 1
                 continue
             if isinstance(body_json, dict):
                 return body_json
             raise
-        except (urllib.error.URLError, TimeoutError, OSError):
-            if attempt < retries:
-                time.sleep(2 ** attempt)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt < retries and (ambiguous_ok or _is_pre_send_error(exc)):
+                time.sleep(_backoff(attempt))
                 attempt += 1
                 continue
             raise
@@ -677,15 +745,18 @@ def call_multipart(method, fields, file_field, file_path):
                 attempt += 1
                 continue
             if exc.code >= 500 and attempt < MAX_RETRIES:
-                time.sleep(2 ** attempt)
+                time.sleep(_backoff(attempt))
                 attempt += 1
                 continue
             if isinstance(body_json, dict):
                 return body_json
             raise
-        except (urllib.error.URLError, TimeoutError, OSError):
-            if attempt < MAX_RETRIES:
-                time.sleep(2 ** attempt)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            # Uploads are never idempotent: a timeout after the body was sent
+            # may already have delivered the file, so only retry pre-send
+            # connection failures.
+            if attempt < MAX_RETRIES and _is_pre_send_error(exc):
+                time.sleep(_backoff(attempt))
                 attempt += 1
                 continue
             raise
