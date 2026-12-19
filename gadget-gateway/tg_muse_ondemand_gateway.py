@@ -70,7 +70,6 @@ from muse_native_approvals import (
 )
 from muse_turn_driver import TurnDriver
 from muse_web_bridge import (
-    DEFAULT_WORKSPACE_FILE_MAX_BYTES,
     HARD_WORKSPACE_FILE_MAX_BYTES,
     capture_browser_screenshot,
     fetch_workspace_file,
@@ -162,6 +161,7 @@ from tg_api import (
 log = logging.getLogger("tg_muse_gateway")
 
 MAX_INBOX_BYTES = 20 * 1024 * 1024  # Telegram Bot API getFile hard limit
+DEFAULT_TG_CLOUD_MEDIA_MAX_BYTES = min(HARD_WORKSPACE_FILE_MAX_BYTES, 49 * 1024 * 1024)
 DEFAULT_INBOX_ACCOUNT_QUOTA_BYTES = 200 * 1024 * 1024
 DEFAULT_INBOX_GLOBAL_QUOTA_BYTES = 1024 * 1024 * 1024
 DEFAULT_INBOX_DIR = "/var/lib/tg-muse-inbox"
@@ -298,7 +298,7 @@ class GatewayConfig:
     enable_browser_screenshots: bool = False
     enable_live_browser_preview: bool = False
     enable_cloud_media_forwarding: bool = False
-    max_cloud_media_bytes: int = DEFAULT_WORKSPACE_FILE_MAX_BYTES
+    max_cloud_media_bytes: int = DEFAULT_TG_CLOUD_MEDIA_MAX_BYTES
     live_preview_interval_sec: float = 5.0
     live_preview_max_duration_sec: int = 60
     web_control_python: str | None = None
@@ -450,7 +450,7 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
     global_enable_cloud_media = raw_global_cloud_media
     raw_max_cloud_media = raw.get(
         "max_cloud_media_bytes",
-        defaults.get("max_cloud_media_bytes", DEFAULT_WORKSPACE_FILE_MAX_BYTES),
+        defaults.get("max_cloud_media_bytes", DEFAULT_TG_CLOUD_MEDIA_MAX_BYTES),
     )
     if isinstance(raw_max_cloud_media, bool):
         raise ValueError("max_cloud_media_bytes must be a positive integer")
@@ -2190,7 +2190,7 @@ class Gateway:
             )
             return True
 
-        max_bytes = int(getattr(self.cfg, "max_cloud_media_bytes", DEFAULT_WORKSPACE_FILE_MAX_BYTES))
+        max_bytes = int(getattr(self.cfg, "max_cloud_media_bytes", DEFAULT_TG_CLOUD_MEDIA_MAX_BYTES))
         if att.byte_len > max_bytes:
             limit_mb = max(1, max_bytes // (1024 * 1024))
             await rt.tg.send_message(
@@ -2275,6 +2275,7 @@ class Gateway:
                             caption=caption,
                             reply_to_message_id=reply_to,
                             thread_id=thread_id,
+                            timeout=120.0,
                         )
                     else:
                         raise
@@ -2312,6 +2313,7 @@ class Gateway:
                             caption=caption,
                             reply_to_message_id=reply_to,
                             thread_id=thread_id,
+                            timeout=120.0,
                         )
                     else:
                         raise
@@ -2324,6 +2326,7 @@ class Gateway:
                     caption=caption,
                     reply_to_message_id=reply_to,
                     thread_id=thread_id,
+                    timeout=120.0,
                 )
             return True
         except Exception as exc:
@@ -4209,7 +4212,10 @@ class Gateway:
                             # The request is now on disk: a crash from here on is handled
                             # by _resume_open_turns(), so Telegram may forget the update.
                             self._confirm_update(rt.cfg.name, upd_id)
-                            view = TurnView(session_id)
+                            view = TurnView(
+                                session_id,
+                                allow_inline_markdown_media=(int(chat_id) > 0),
+                            )
                             cancel_cb_data = (
                                 f"tc:{turn_entry['token']}" if turn_entry is not None else None
                             )
@@ -4944,7 +4950,11 @@ class Gateway:
                 status_msg_id = meta.get("status_msg_id")
             except Exception:
                 pass
-            view = TurnView(row.get("session_id"), channel="telegram")
+            view = TurnView(
+                row.get("session_id"),
+                channel="telegram",
+                allow_inline_markdown_media=(chat_id is not None and int(chat_id) > 0),
+            )
             resumed_entry = (
                 self._register_active_turn(
                     rt, int(chat_id), thread_id, row.get("session_id"), submitted=True
