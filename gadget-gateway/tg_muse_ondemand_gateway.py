@@ -220,6 +220,8 @@ WAKE_PROGRESS_SEC = 30.0        # how often the wake notice is refreshed while w
 CALLBACK_CLAIM_RENEW_SEC = 60.0  # independent of slow Telegram redelivery batches
 ON_RECORD_TIMEOUT_SEC = 20.0      # per-invocation cap for hooks.on_record_script
 ON_RECORD_DRAIN_SEC = 25.0        # shutdown grace for in-flight on_record hooks
+ON_RECORD_MAX_CONCURRENT = 4      # max concurrent on_record hook subprocesses
+ON_RECORD_MAX_PENDING = 64        # upper bound on queued/running background hook tasks
 KEEP_AWAKE_RETRY_BASE_SEC = 30.0   # first retry delay after a failed always-on prewarm
 KEEP_AWAKE_RETRY_MAX_SEC = 600.0   # cap for the exponential prewarm backoff
 
@@ -1474,6 +1476,7 @@ class Gateway:
         self._handler_tasks: set[asyncio.Task] = set()
         # Fire-and-forget work (e.g. on_record hooks) that must outlive its caller.
         self._background_tasks: set[asyncio.Task] = set()
+        self._on_record_sem: asyncio.Semaphore | None = None
         self._active_watches: dict[tuple[str, int, int | None], dict[str, Any]] = {}
         self._watch_tokens: dict[str, tuple[str, int, int | None]] = {}
         self._active_turns: dict[tuple[str, int, int | None], dict[str, Any]] = {}
@@ -2997,12 +3000,17 @@ class Gateway:
             },
         }
         try:
+            subproc_kw: dict[str, Any] = {
+                "stdin": asyncio.subprocess.PIPE,
+                "stdout": asyncio.subprocess.DEVNULL,
+                "stderr": asyncio.subprocess.PIPE,
+            }
+            if os.name == "posix":
+                subproc_kw["start_new_session"] = True
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
                 script,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
+                **subproc_kw,
             )
             _, stderr = await asyncio.wait_for(
                 proc.communicate(json.dumps(event, ensure_ascii=False).encode("utf-8")),
@@ -3011,12 +3019,23 @@ class Gateway:
             if proc.returncode != 0:
                 log.warning("[%s] on_record_script rc=%d: %s", rt.cfg.name, proc.returncode, stderr.decode("utf-8", "replace")[:200])
         except BaseException as exc:
-            # A hung or interrupted hook must never be left running as an orphan.
+            # A hung or interrupted hook (and any grandchild processes it spawned)
+            # must never be left running as an orphan.
             if proc is not None and proc.returncode is None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
+                killed = False
+                if os.name == "posix" and getattr(proc, "pid", None):
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        killed = True
+                    except ProcessLookupError:
+                        killed = True
+                    except OSError:
+                        killed = False
+                if not killed:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=5.0)
                 except BaseException:
@@ -3032,18 +3051,29 @@ class Gateway:
         thread_id: int | None,
         source_message_id: int,
         records: Iterable[tuple[str, str]],
-    ) -> asyncio.Task[None]:
+    ) -> asyncio.Task[None] | None:
         """Run on_record hooks in the background, in order, with a strong task reference.
 
         Records of one turn run sequentially so the external store always sees the
-        user message before the assistant reply. The task is tracked so it is not
-        garbage-collected mid-run and is drained on shutdown.
+        user message before the assistant reply. Concurrency and pending queue depth
+        are bounded so a stalled external hook cannot grow tasks unboundedly.
         """
+        if len(self._background_tasks) >= ON_RECORD_MAX_PENDING:
+            log.warning(
+                "[%s] Dropping on_record hook task: pending queue limit (%d) reached",
+                rt.cfg.name,
+                ON_RECORD_MAX_PENDING,
+            )
+            return None
         items = tuple(records)
+        if self._on_record_sem is None:
+            self._on_record_sem = asyncio.Semaphore(ON_RECORD_MAX_CONCURRENT)
+        sem = self._on_record_sem
 
         async def _run() -> None:
-            for role, text in items:
-                await self._fire_on_record_hook(rt, chat_id, thread_id, source_message_id, role, text)
+            async with sem:
+                for role, text in items:
+                    await self._fire_on_record_hook(rt, chat_id, thread_id, source_message_id, role, text)
 
         task = asyncio.create_task(_run())
         self._background_tasks.add(task)

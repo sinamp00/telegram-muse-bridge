@@ -108,7 +108,72 @@ class OnRecordHookTests(unittest.IsolatedAsyncioTestCase):
             gateway.cfg.on_record_script = str(root / "does-not-exist.py")
             try:
                 task = gateway._schedule_on_record(rt, 1001, None, 1, (("user", "x"),))
+                assert task is not None
                 await asyncio.wait_for(task, timeout=5.0)
+            finally:
+                gateway.store.close()
+                gateway.lease_store.close()
+
+    async def test_hung_hook_kills_process_group_grandchildren(self) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX process groups only")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            child_pid_file = root / "child.pid"
+            script = _write_script(
+                root / "spawn_child.py",
+                f"""
+                import subprocess, sys, time
+                sys.stdin.read()
+                p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+                with open({str(child_pid_file)!r}, "w") as fh:
+                    fh.write(str(p.pid))
+                time.sleep(120)
+                """,
+            )
+            gateway, rt, _tg = _make_gateway(root)
+            gateway.cfg.on_record_script = script
+            try:
+                with mock.patch.object(gw, "ON_RECORD_TIMEOUT_SEC", 1.5):
+                    await gateway._fire_on_record_hook(rt, 1001, None, 8, "user", "hi")
+                self.assertTrue(child_pid_file.exists())
+                child_pid = int(child_pid_file.read_text())
+                # Give kernel a brief moment to reap the SIGKILLed grandchild
+                deadline = time.monotonic() + 2.0
+                alive = True
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(child_pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                        break
+                    time.sleep(0.05)
+                self.assertFalse(alive, f"Grandchild pid {child_pid} survived process-group kill")
+            finally:
+                gateway.store.close()
+                gateway.lease_store.close()
+
+    async def test_schedule_on_record_enforces_pending_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gateway, rt, _tg = _make_gateway(root)
+            gate = asyncio.Event()
+
+            async def _slow_hook(*_a, **_kw) -> None:
+                await gate.wait()
+
+            gateway._fire_on_record_hook = _slow_hook  # type: ignore[method-assign]
+            try:
+                with mock.patch.object(gw, "ON_RECORD_MAX_PENDING", 2):
+                    t1 = gateway._schedule_on_record(rt, 1001, None, 1, (("user", "a"),))
+                    t2 = gateway._schedule_on_record(rt, 1001, None, 2, (("user", "b"),))
+                    t3 = gateway._schedule_on_record(rt, 1001, None, 3, (("user", "c"),))
+                    self.assertIsNotNone(t1)
+                    self.assertIsNotNone(t2)
+                    self.assertIsNone(t3)
+                    self.assertEqual(len(gateway._background_tasks), 2)
+                gate.set()
+                await asyncio.gather(*(t for t in (t1, t2) if t is not None))
             finally:
                 gateway.store.close()
                 gateway.lease_store.close()
