@@ -4,14 +4,14 @@
 
 ### English
 
-- **Faster Telegram I/O (keep-alive connection pool)**: `TelegramClient` reuses persistent HTTP(S) connections instead of a new TCP + TLS handshake per Bot API call, which removes typically 100–500 ms from every `sendMessage`, streaming edit, upload and long poll. Only connections whose previous response was fully read are reused. A request on a server-closed idle socket is retried once on a fresh one, and `HTTPS_PROXY` tunnels and the no-redirect policy are preserved.
+- **Faster Telegram I/O (keep-alive connection pool)**: `TelegramClient` reuses persistent HTTP(S) connections via a checkout/checkin pool instead of a new TCP + TLS handshake per Bot API call, removing typically 100–500 ms from every `sendMessage`, streaming edit, upload and long poll. Only fully consumed 2xx responses are returned to the pool after `close()`, idle sockets are health-checked before reuse to discard peer-closed connections prior to writing, post-send stale-socket retries are restricted to idempotent Bot API methods (never blindly duplicating non-idempotent sends), pooled connections are closed on gateway shutdown, and `HTTPS_PROXY`/`HTTP_PROXY` auth handling and the no-redirect policy are preserved.
 - **Faster wake detection**: readiness probe polls every 0.2 s for the first 20 s after starting the unit (was 1 s).
 - **`/ping` command**: Telegram API and Muse socket latency, mode and gateway uptime. It never wakes Muse.
 - **Setup wizard**: `scripts/setup.py --keep-awake` writes always-on mode into the generated config.
 
 ### 中文
 
-- **Telegram 连接复用（keep-alive 连接池）**：每次 Bot API 调用不再重新建立 TCP + TLS 连接，流式编辑、发送与长轮询明显更快；仅复用已完整读取响应的连接，服务端关闭的空闲连接自动重试一次，代理与禁止重定向策略保持不变。
+- **Telegram 连接复用（keep-alive 连接池）**：每次 Bot API 调用通过借出-归还（checkout/checkin）连接池复用持久 HTTP(S) 连接，流式编辑、发送与长轮询明显更快；仅在响应 `close()` 后将已完整读取的 2xx 连接归还池中，复用前先用非阻塞健康预检剔除服务端已关闭的空闲连接，请求发出后的断连重试仅限幂等方法（绝不盲目重复发送非幂等消息/媒体），网关退出时统一关闭连接池，并完整保留代理鉴权（含普通 HTTP 代理与 CONNECT 隧道）及禁止重定向策略。
 - **更快的唤醒检测**：启动后前 20 秒每 0.2 秒探测一次（原为 1 秒）。
 - **`/ping` 命令**：显示 Telegram 与 Muse 延迟、模式与网关运行时长（不会唤醒 Muse）。
 - **安装向导**：`scripts/setup.py --keep-awake` 直接生成常驻在线配置。

@@ -9,12 +9,15 @@ Extracted from ``tg_muse_ondemand_gateway.py`` for modular reuse while preservin
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import http.client
 import importlib
 import importlib.util
 import json
 import logging
 import re
+import select
+import socket
 import ssl
 import sys
 import threading
@@ -222,37 +225,203 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
+_IDEMPOTENT_TG_METHODS = frozenset(
+    {
+        "getMe",
+        "getUpdates",
+        "getFile",
+        "setMyCommands",
+        "sendChatAction",
+        "editMessageText",
+        "editMessageCaption",
+        "editMessageReplyMarkup",
+        "deleteMessage",
+        "sendMessageDraft",
+    }
+)
+
+
+def _is_idempotent_request(req: urllib.request.Request) -> bool:
+    """Return True only when retrying a request after writing bytes is safe."""
+    if req.get_method().upper() in ("GET", "HEAD"):
+        return True
+    if req.data is not None and not isinstance(req.data, (bytes, bytearray)):
+        return False
+    path = urllib.parse.urlsplit(req.full_url).path.rstrip("/")
+    api_method = path.rsplit("/", 1)[-1]
+    return api_method in _IDEMPOTENT_TG_METHODS
+
+
+class _PooledHTTPResponse:
+    """Checkout/checkin wrapper around ``http.client.HTTPResponse``.
+
+    A pooled connection is only returned to the idle list once the caller has
+    closed this response *and* the underlying HTTP response was cleanly and
+    fully consumed (2xx, Content-Length exhausted, not chunked, not closing).
+    """
+
+    def __init__(
+        self,
+        resp: Any,
+        pool: "_KeepAlivePool",
+        key: tuple[Any, ...],
+        conn: Any,
+    ) -> None:
+        self._resp = resp
+        self._pool = pool
+        self._key = key
+        self._conn: Any = conn
+        self._release_lock = threading.Lock()
+        self.url: str = getattr(resp, "url", "")
+        self.msg: str = getattr(resp, "msg", "")
+
+    def _release(self) -> None:
+        with self._release_lock:
+            conn = self._conn
+            if conn is None:
+                return
+            self._conn = None
+        try:
+            self._resp.close()
+        except Exception:
+            self._pool.discard(conn)
+            return
+        reusable = self._pool._reusable(self._resp)
+        self._pool.checkin(self._key, conn, reusable=reusable)
+
+    def close(self) -> None:
+        self._release()
+
+    def __enter__(self) -> "_PooledHTTPResponse":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        if getattr(self, "_conn", None) is not None:
+            try:
+                self._release()
+            except Exception:
+                pass
+
+    def read(self, amt: int | None = None) -> bytes:
+        if amt is None:
+            return self._resp.read()
+        return self._resp.read(amt)
+
+    def readline(self, limit: int = -1) -> bytes:
+        return self._resp.readline(limit)
+
+    def readlines(self, hint: int = -1) -> list[bytes]:
+        return self._resp.readlines(hint)
+
+    def info(self) -> Any:
+        return self._resp.info()
+
+    def geturl(self) -> str:
+        return self.url
+
+    def getcode(self) -> int:
+        return self._resp.status
+
+    def isclosed(self) -> bool:
+        return self._conn is None or self._resp.isclosed()
+
+    @property
+    def status(self) -> int:
+        return self._resp.status
+
+    @property
+    def code(self) -> int:
+        return self._resp.status
+
+    @property
+    def reason(self) -> str:
+        return self._resp.reason
+
+    @property
+    def headers(self) -> Any:
+        return self._resp.headers
+
+    @property
+    def closed(self) -> bool:
+        return self._conn is None or bool(getattr(self._resp, "closed", False))
+
+    def __iter__(self) -> Any:
+        return iter(self._resp)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._resp, name)
+
+
 class _KeepAlivePool:
-    """Thread-safe pool of persistent HTTP(S) connections for urllib openers.
+    """Thread-safe checkout/checkin pool of persistent HTTP(S) connections.
 
     urllib's stock handlers send ``Connection: close`` and pay a fresh TCP + TLS
     handshake on every Bot API call (often 100-500 ms to api.telegram.org). This
-    pool keeps connections open between calls, so streaming edits, sendMessage
-    bursts and long polling reuse one socket per concurrent caller.
+    pool keeps idle sockets open between calls so streaming edits, sendMessage
+    bursts, and long polling reuse healthy connections.
 
-    A connection goes back into rotation only when its previous response was
-    read to the end (Content-Length fully consumed, no ``Connection: close``).
-    Anything else is closed, so a half-read body can never corrupt a later call.
-    A request that fails on a *reused* socket because the server dropped the
-    idle connection is retried once on a fresh socket, as urllib3 does.
+    A connection is strictly checked out until ``_PooledHTTPResponse.close()``
+    returns it, preventing concurrent ``isclosed()`` races. Before reuse, idle
+    sockets are health-checked with non-blocking ``poll``/``select`` to evict
+    peer-closed connections *before* writing bytes. Only explicitly idempotent
+    requests retry once after a post-write stale-socket disconnect.
     """
 
     MAX_IDLE = 8
     IDLE_TTL_SEC = 45.0
-    ABANDONED_SEC = 300.0
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        # key -> list of [conn, last_response, last_used_monotonic]
-        self._entries: dict[tuple[str, str, str | None], list[list[Any]]] = {}
+        # key -> list of (conn, idle_since_monotonic), oldest at index 0
+        self._idle: dict[tuple[Any, ...], list[tuple[Any, float]]] = {}
+        self._checked_out: set[Any] = set()
+        self._closed = False
+
+    def __del__(self) -> None:
+        try:
+            self.close_all()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _close_quietly(conn: Any) -> None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _is_socket_healthy(conn: Any) -> bool:
+        sock = getattr(conn, "sock", None)
+        if sock is None:
+            return False
+        try:
+            if sock.fileno() < 0:
+                return False
+            pending = getattr(sock, "pending", None)
+            if callable(pending) and pending() > 0:
+                return False
+            if hasattr(select, "poll"):
+                poller = select.poll()
+                poller.register(sock, select.POLLIN)
+                return not poller.poll(0)
+            readable, _, errored = select.select([sock], [], [sock], 0)
+            return not readable and not errored
+        except (OSError, ValueError):
+            return False
 
     @staticmethod
     def _reusable(resp: Any) -> bool:
         if resp is None:
             return False
         try:
+            status = getattr(resp, "status", 0)
             return (
-                resp.isclosed()
+                200 <= status < 300
+                and resp.isclosed()
                 and not resp.will_close
                 and not getattr(resp, "chunked", False)
                 and getattr(resp, "length", None) == 0
@@ -260,57 +429,77 @@ class _KeepAlivePool:
         except Exception:
             return False
 
-    def acquire(self, key: tuple[str, str, str | None]) -> Any | None:
+    def acquire(self, key: tuple[Any, ...]) -> Any | None:
         now = time.monotonic()
+        stale: list[Any] = []
+        found = None
         with self._lock:
-            entries = self._entries.get(key, [])
-            keep: list[list[Any]] = []
-            found = None
-            for entry in entries:
-                conn, resp, used = entry
-                closed = False
-                try:
-                    closed = resp is None or resp.isclosed()
-                except Exception:
-                    closed = True
-                if not closed:
-                    # Still being read by another caller; forget it only if abandoned.
-                    if now - used > self.ABANDONED_SEC:
-                        conn.close()
-                    else:
-                        keep.append(entry)
+            if self._closed:
+                return None
+            entries = self._idle.get(key)
+            if not entries:
+                return None
+            # Drop TTL-expired sockets from the oldest end first.
+            while entries and now - entries[0][1] >= self.IDLE_TTL_SEC:
+                old_conn, _ = entries.pop(0)
+                stale.append(old_conn)
+            # Pop LIFO so the freshest connection is reused first.
+            while entries:
+                conn, idle_since = entries.pop()
+                if now - idle_since >= self.IDLE_TTL_SEC or not self._is_socket_healthy(conn):
+                    stale.append(conn)
                     continue
-                if found is None and self._reusable(resp) and now - used < self.IDLE_TTL_SEC:
-                    found = conn
-                    continue
-                conn.close()
-            self._entries[key] = keep
-            return found
+                found = conn
+                self._checked_out.add(conn)
+                break
+            if not entries:
+                self._idle.pop(key, None)
+        for old_conn in stale:
+            self._close_quietly(old_conn)
+        return found
 
-    def release(self, key: tuple[str, str, str | None], conn: Any, resp: Any) -> None:
+    def track_checkout(self, conn: Any) -> None:
         with self._lock:
-            entries = self._entries.setdefault(key, [])
-            entries.append([conn, resp, time.monotonic()])
-            while len(entries) > self.MAX_IDLE:
-                old = entries.pop(0)
-                try:
-                    if old[1] is None or old[1].isclosed():
-                        old[0].close()
-                    else:
-                        # Still in use: keep it, drop it from tracking only.
-                        pass
-                except Exception:
-                    pass
+            if not self._closed:
+                self._checked_out.add(conn)
+
+    def checkin(self, key: tuple[Any, ...], conn: Any, *, reusable: bool) -> None:
+        evicted: list[Any] = []
+        with self._lock:
+            self._checked_out.discard(conn)
+            should_close = (
+                (not reusable)
+                or self._closed
+                or (not self._is_socket_healthy(conn))
+            )
+            if not should_close:
+                entries = self._idle.setdefault(key, [])
+                entries.append((conn, time.monotonic()))
+                while len(entries) > self.MAX_IDLE:
+                    old_conn, _ = entries.pop(0)
+                    evicted.append(old_conn)
+        if should_close:
+            self._close_quietly(conn)
+        for old_conn in evicted:
+            self._close_quietly(old_conn)
+
+    def discard(self, conn: Any) -> None:
+        with self._lock:
+            self._checked_out.discard(conn)
+        self._close_quietly(conn)
 
     def close_all(self) -> None:
+        to_close: list[Any] = []
         with self._lock:
-            for entries in self._entries.values():
-                for conn, _resp, _used in entries:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-            self._entries.clear()
+            self._closed = True
+            for entries in self._idle.values():
+                for conn, _ in entries:
+                    to_close.append(conn)
+            self._idle.clear()
+            to_close.extend(self._checked_out)
+            self._checked_out.clear()
+        for conn in to_close:
+            self._close_quietly(conn)
 
 
 _STALE_SOCKET_ERRORS = (
@@ -328,27 +517,40 @@ def _keepalive_open(handler: Any, conn_cls: Any, req: urllib.request.Request, **
     if not host:
         raise urllib.error.URLError("no host given")
     tunnel_host = getattr(req, "_tunnel_host", None)
-    key = (conn_cls.__name__, host, tunnel_host)
     headers = dict(req.unredirected_hdrs)
     headers.update({k: v for k, v in req.headers.items() if k not in headers})
     headers["Connection"] = "keep-alive"
     headers = {name.title(): val for name, val in headers.items()}
     tunnel_headers: dict[str, str] = {}
+    proxy_auth_key = ""
     if "Proxy-Authorization" in headers:
-        tunnel_headers["Proxy-Authorization"] = headers.pop("Proxy-Authorization")
+        proxy_auth_key = hashlib.sha256(headers["Proxy-Authorization"].encode("utf-8")).hexdigest()[:16]
+        if tunnel_host:
+            tunnel_headers["Proxy-Authorization"] = headers.pop("Proxy-Authorization")
+    key = (conn_cls.__name__, host, tunnel_host, proxy_auth_key)
 
-    for attempt in range(2):
-        conn = handler._pool.acquire(key)
+    can_retry_stale = _is_idempotent_request(req)
+    max_attempts = 2 if can_retry_stale else 1
+
+    for attempt in range(max_attempts):
+        conn = handler._pool.acquire(key) if attempt == 0 else None
         reused = conn is not None
         if conn is None:
             conn = conn_cls(host, timeout=req.timeout, **conn_kwargs)
+            conn.set_debuglevel(handler._debuglevel)
             if tunnel_host:
                 conn.set_tunnel(tunnel_host, headers=tunnel_headers)
+            handler._pool.track_checkout(conn)
         else:
-            conn.timeout = req.timeout
+            effective_timeout = (
+                socket.getdefaulttimeout()
+                if req.timeout is socket._GLOBAL_DEFAULT_TIMEOUT
+                else req.timeout
+            )
+            conn.timeout = effective_timeout
             if conn.sock is not None:
                 try:
-                    conn.sock.settimeout(req.timeout)
+                    conn.sock.settimeout(effective_timeout)
                 except OSError:
                     pass
         try:
@@ -360,23 +562,27 @@ def _keepalive_open(handler: Any, conn_cls: Any, req: urllib.request.Request, **
             except OSError as err:
                 raise urllib.error.URLError(err)
             resp = conn.getresponse()
-        except _STALE_SOCKET_ERRORS:
-            conn.close()
-            if reused and attempt == 0:
+        except _STALE_SOCKET_ERRORS as err:
+            handler._pool.discard(conn)
+            if reused and can_retry_stale and attempt == 0:
                 continue
-            raise urllib.error.URLError("connection closed by remote")
+            raise urllib.error.URLError(err)
         except urllib.error.URLError as err:
-            conn.close()
-            if reused and attempt == 0 and isinstance(err.reason, _STALE_SOCKET_ERRORS):
+            handler._pool.discard(conn)
+            if (
+                reused
+                and can_retry_stale
+                and attempt == 0
+                and isinstance(err.reason, _STALE_SOCKET_ERRORS)
+            ):
                 continue
             raise
         except BaseException:
-            conn.close()
+            handler._pool.discard(conn)
             raise
-        handler._pool.release(key, conn, resp)
         resp.url = req.get_full_url()
         resp.msg = resp.reason
-        return resp
+        return _PooledHTTPResponse(resp, handler._pool, key, conn)
     raise urllib.error.URLError("connection closed by remote")
 
 
@@ -586,6 +792,14 @@ class TelegramClient:
     def __repr__(self) -> str:
         return f"TelegramClient(api_base={self.api_base!r})"
 
+    def close(self) -> None:
+        """Close all pooled HTTP(S) keep-alive connections."""
+        for handler_attr in ("_https_handler", "_http_handler"):
+            handler = getattr(self, handler_attr, None)
+            pool = getattr(handler, "_pool", None) if handler is not None else None
+            if pool is not None:
+                pool.close_all()
+
     def _redact(self, text: str) -> str:
         return redact_secrets(text, (self.token,))
 
@@ -620,9 +834,12 @@ class TelegramClient:
             except urllib.error.HTTPError as exc:
                 err_body = ""
                 try:
-                    err_body = exc.read().decode("utf-8", "replace")
-                except Exception:
-                    err_body = str(exc.reason or "")
+                    try:
+                        err_body = exc.read().decode("utf-8", "replace")
+                    except Exception:
+                        err_body = str(exc.reason or "")
+                finally:
+                    exc.close()
                 retry_after: float | None = None
                 if exc.code == 429:
                     try:
@@ -869,9 +1086,12 @@ class TelegramClient:
             except urllib.error.HTTPError as exc:
                 err_body = ""
                 try:
-                    err_body = exc.read().decode("utf-8", "replace")
-                except Exception:
-                    err_body = str(exc.reason or "")
+                    try:
+                        err_body = exc.read().decode("utf-8", "replace")
+                    except Exception:
+                        err_body = str(exc.reason or "")
+                finally:
+                    exc.close()
                 if exc.code == 429 and attempt < 2:
                     retry_after = 3
                     try:
@@ -1195,9 +1415,12 @@ class TelegramClient:
                     raise RuntimeError(f"Telegram HTTP {resp.status} redirect rejected on file download")
                 return resp.read(limit + 1)
         except urllib.error.HTTPError as exc:
-            raise RuntimeError(
-                self._redact(f"Telegram HTTP {exc.code} on file download")
-            ) from None
+            try:
+                raise RuntimeError(
+                    self._redact(f"Telegram HTTP {exc.code} on file download")
+                ) from None
+            finally:
+                exc.close()
         except urllib.error.URLError as exc:
             raise RuntimeError(
                 self._redact(f"Telegram network error on file download: {exc.reason}")
@@ -1235,6 +1458,7 @@ __all__ = [
     "_KeepAliveHTTPSHandler",
     "_KeepAlivePool",
     "_NoRedirectHandler",
+    "_PooledHTTPResponse",
     "_TG_BOT_TOKEN_RE",
     "_TG_BOT_URL_TOKEN_RE",
     "_ensure_dynamic_credentials_shim",

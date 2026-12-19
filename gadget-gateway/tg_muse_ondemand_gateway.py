@@ -5697,6 +5697,12 @@ class Gateway:
             for rt in self.runtimes:
                 if rt.hub is not None:
                     await rt.hub.shutdown()
+            for rt in self.runtimes:
+                if rt.tg is not None and hasattr(rt.tg, "close"):
+                    try:
+                        rt.tg.close()
+                    except Exception:
+                        pass
             self.store.close()
             self.lease_store.close()
             if self.alert_store is not None and hasattr(self.alert_store, "close"):
