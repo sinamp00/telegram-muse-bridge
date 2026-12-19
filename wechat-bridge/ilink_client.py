@@ -43,6 +43,9 @@ ILINK_APP_ID = "bot"
 ILINK_APP_CLIENT_VERSION = (2 << 16) | (4 << 8) | 10
 DEFAULT_LONG_POLL_TIMEOUT_MS = 35_000
 MIN_LONG_POLL_TIMEOUT_MS = 1_000
+# Client-side slack on top of the server's long-poll hold time, so an empty
+# long-poll answer that arrives right at the deadline is not cut off.
+LONG_POLL_GRACE_SECONDS = 5.0
 DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
 T = TypeVar("T")
 
@@ -327,7 +330,17 @@ class ILinkClient:
         params: Mapping[str, str] | None,
         json_body: Mapping[str, Any] | None,
         extensions: Mapping[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> bytes:
+        stream_kwargs: dict[str, Any] = {}
+        if timeout is not None:
+            # The client-wide default (request_timeout_seconds, 15s) would
+            # otherwise abort every 35s long poll after 15s with a ReadTimeout,
+            # tearing the connection down. Connect stays on the short timeout so
+            # a dead network is still detected quickly.
+            stream_kwargs["timeout"] = httpx.Timeout(
+                timeout, connect=min(timeout, self.config.request_timeout_seconds)
+            )
         async with self._client.stream(
             method,
             url,
@@ -336,6 +349,7 @@ class ILinkClient:
             json=json_body,
             extensions=extensions,
             follow_redirects=False,
+            **stream_kwargs,
         ) as response:
             if 300 <= response.status_code < 400:
                 raise ILinkError(
@@ -434,6 +448,7 @@ class ILinkClient:
         pinned_url, headers, extensions = self._validated_pinned_target(
             base_url, endpoint, self._headers(credentials)
         )
+        effective_timeout = timeout or self.config.request_timeout_seconds
         try:
             payload = await self._with_abort(
                 self._perform(
@@ -443,8 +458,9 @@ class ILinkClient:
                     params=params,
                     json_body=json_body,
                     extensions=extensions,
+                    timeout=effective_timeout,
                 ),
-                timeout=timeout or self.config.request_timeout_seconds,
+                timeout=effective_timeout,
                 abort_signal=abort_signal,
             )
         except ILinkError:
@@ -521,7 +537,7 @@ class ILinkClient:
                         "get_updates_buf": get_updates_buf,
                         "base_info": self._base_info(),
                     },
-                    timeout=timeout_ms / 1000.0,
+                    timeout=timeout_ms / 1000.0 + LONG_POLL_GRACE_SECONDS,
                     abort_signal=abort_signal,
                 )
             except ILinkError as exc:
@@ -760,7 +776,7 @@ class QRLoginSession:
                 base_url=self.current_base_url,
                 endpoint="ilink/bot/get_qrcode_status",
                 params=params,
-                timeout=(DEFAULT_LONG_POLL_TIMEOUT_MS / 1000.0) + 5.0,
+                timeout=(DEFAULT_LONG_POLL_TIMEOUT_MS / 1000.0) + LONG_POLL_GRACE_SECONDS,
                 abort_signal=abort_signal,
             )
         except ILinkError as exc:

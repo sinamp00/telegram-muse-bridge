@@ -274,6 +274,23 @@ class ClientProtocolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.longpolling_timeout_ms, DEFAULT_LONG_POLL_TIMEOUT_MS)
                 self.assertEqual(client._next_long_poll_timeout_ms, 35_000)
 
+    async def test_long_poll_read_timeout_outlasts_server_hold(self):
+        seen: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(dict(request.extensions.get("timeout") or {}))
+            return response({"ret": 0, "get_updates_buf": "c"})
+
+        with tempfile.TemporaryDirectory() as temp:
+            async with ILinkClient(
+                config(), transport=httpx.MockTransport(handler), credential_store=make_store(temp)
+            ) as client:
+                await client.get_updates()
+        hold = DEFAULT_LONG_POLL_TIMEOUT_MS / 1000.0
+        # The 15s client default used to cut every 35s long poll short.
+        self.assertGreater(seen[0]["read"], hold)
+        self.assertLessEqual(seen[0]["connect"], config().request_timeout_seconds)
+
     async def test_long_poll_cancellation(self):
         started = asyncio.Event()
         release = asyncio.Event()
