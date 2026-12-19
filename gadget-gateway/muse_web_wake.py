@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import socket
 import time
 
 log = logging.getLogger("tg_muse_gateway")
@@ -18,6 +19,11 @@ class WakeError(Exception):
 
 class TemporaryFailure(Exception):
     """Service unavailable during a cold start."""
+
+
+# A DNS blip (socket.gaierror is an OSError, not a ConnectionError) must not
+# abort the wake attempt; the caller owns the overall deadline.
+_TRANSIENT_ERRORS = (TemporaryFailure, ConnectionError, TimeoutError, socket.gaierror)
 
 
 def _cookie(path: str) -> str:
@@ -82,7 +88,7 @@ async def wake_loop(account, request) -> None:
     while True:
         try:
             info = await request()
-        except (TemporaryFailure, ConnectionError, TimeoutError):
+        except _TRANSIENT_ERRORS:
             await asyncio.sleep(5)
             continue
         state = info.get("vm_state")
@@ -104,7 +110,7 @@ async def wake_loop(account, request) -> None:
         if time.monotonic() >= next_post:
             try:
                 await request({"vm_id": vm, "retry_count": retry})
-            except (TemporaryFailure, ConnectionError, TimeoutError):
+            except _TRANSIENT_ERRORS:
                 log.warning("[%s] Web Wake unconfirmed, rechecking session", account)
             else:
                 log.info("[%s] Web Wake submitted (retry_count=%d)", account, retry)

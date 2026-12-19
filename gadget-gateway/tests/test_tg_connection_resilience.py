@@ -380,5 +380,25 @@ class PollLoopResilienceTests(unittest.IsolatedAsyncioTestCase):
             self.assertLess(time.monotonic() - start, 1.0)
 
 
+class WebWakeTransientErrorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dns_failure_is_retried_not_fatal(self) -> None:
+        import muse_web_wake
+
+        replies: list = [
+            socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution"),
+            {"vm_state": "RUNNING", "vm_id": "vm-1"},
+        ]
+
+        async def request(*_args):
+            item = replies.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        with mock.patch.object(muse_web_wake.asyncio, "sleep", mock.AsyncMock()):
+            await muse_web_wake.wake_loop("demo", request)
+        self.assertEqual(replies, [])
+
+
 if __name__ == "__main__":
     unittest.main()
