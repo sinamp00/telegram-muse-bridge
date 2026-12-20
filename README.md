@@ -118,8 +118,12 @@ flowchart LR
    sudo systemctl daemon-reload && sudo systemctl enable --now tg-muse-gateway.service
    # Safe idempotent production upgrades (enforces --chmod=D755,F644, never uses --delete,
    # validates --check & muse_doctor.py preflight before restarting services):
-   sudo bash /opt/telegram-muse-bridge/scripts/deploy.sh
+   sudo bash /path/to/reviewed-checkout/scripts/deploy.sh --skip-wechat
    ```
+   Run upgrades from a separate, reviewed checkout. Omit `--skip-wechat` for a dual-channel installation. Run with `--dry-run` first. After preflight, `VERSION` and `DEPLOYMENT.json` describe the on-disk revision and top-level module hashes. They do not confirm that services restarted. The sync preserves host-local voice modules and keeps only the 3 most recent `.rollback.*` snapshots on success. Existing systemd units require a separate update.
+
+   **Cross-channel approvals** use the account's effective Telegram user allowlist. For multiple private users, set `accounts[].cross_channel_admin_id` to one authorized positive integer ID (otherwise falls back to an allowlisted `web_wake_admin_id`). Without an explicit or fallback recipient, only a single eligible user receives cards. Chat-only accounts receive none.
+
    Full step-by-step guide (including manual template setup, optional Web Wake, native approvals, and `/screen`): **[`gadget-gateway/DEPLOY.md`](gadget-gateway/DEPLOY.md)**.
 
 ### Option B — Add WeChat (iLink) Channel to Mode 2
@@ -168,7 +172,8 @@ See [`docs/MODE1_IN_VM_GUIDE.md`](docs/MODE1_IN_VM_GUIDE.md) for the complete Mo
 | :--- | :---: | :--- |
 | `/status` | No | Show awake/sleeping state, active session, and idle sleep countdown |
 | `/sleep` | No | Immediately disconnect `musegadget` (blocked safely if a turn or native approval is pending) |
-| `/keepawake [on\|off\|default]` | On enable | Always-on mode: keep the Muse connection prewarmed and never auto-sleep (note: when combined with `web_wake_profile`, suspended cloud VMs are periodically woken via Chromium) |
+| `/ping` | No | Latency check: Telegram API round-trip, Muse socket round-trip (only if already running), mode and gateway uptime |
+| `/keepawake [daemon\|on\|off\|default]` | On `on` / keeps unit running on `daemon` | Keep-awake mode: `daemon` (recommended) keeps `musegadget` running passively so cloud-woken VMs auto-connect within ≤60s without background Web Wake/Chromium, with an automatic auth-rejection/pairing-revoked circuit breaker; `on` proactively prewarms via `ensure_awake()` (note: with `web_wake_profile`, suspended cloud VMs are periodically woken via Chromium) |
 | `/new` | No | Create a fresh isolated Side Chat (`UUIDv5`) |
 | `/main` | No | Switch back to Muse main chat |
 | `/sessions` | No | List tracked side chats (`/use <n>` to switch, `/rename <n> <name>` to label) |
@@ -269,3 +274,7 @@ Questions, bug reports, or ideas? Open an [Issue](https://github.com/z1010223zer
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Operations
+
+See [non-root service staging, gap review and deployment rollback](docs/isolated-operations.md).

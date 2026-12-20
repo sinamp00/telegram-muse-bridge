@@ -220,8 +220,11 @@ def build_tg_config(
     web_wake_vm_sha256: str = "",
     web_wake_admin_id: int | None = None,
     web_control_python: str | None = None,
+    keep_awake: bool | str = False,
 ) -> dict[str, Any]:
     """Build a schema-valid Telegram gateway config dict preserving fail-closed defaults."""
+    if not isinstance(keep_awake, bool) and keep_awake != "daemon":
+        raise ValueError("keep_awake must be a boolean or 'daemon'")
     acct = validate_account_identifier(account_name, "account")
     token = str(bot_token or "").strip()
     if not token or any(ch in token for ch in ("\r", "\n", "\x00")):
@@ -270,6 +273,7 @@ def build_tg_config(
         },
         "defaults": {
             "idle_timeout_sec": 600,
+            "keep_awake": keep_awake,
             "wake_timeout_sec": 600,
             "reply_timeout_sec": 300,
             "use_side_chat": eff_use_side_chat,
@@ -412,6 +416,10 @@ def render_tg_systemd_unit(
         "",
         "[Service]",
         "Type=simple",
+        "ProtectSystem=full",
+        "ProtectKernelTunables=true",
+        "ProtectKernelModules=true",
+        "ProtectControlGroups=true",
     ]
     if effective_group:
         lines.extend(
@@ -922,6 +930,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Opt in to /watch live browser preview (default: disabled / fail-closed).",
     )
     parser.add_argument(
+        "--keep-awake",
+        action="store_true",
+        default=False,
+        help="Always-on mode: keep the Muse connection prewarmed and never idle-sleep (default: on-demand).",
+    )
+    parser.add_argument(
         "--web-wake-profile",
         default=None,
         help="Optional isolated Web Wake Linux user profile (muse-wake-<name>); requires --web-wake-vm-sha256.",
@@ -1206,6 +1220,7 @@ def run_wizard(
             enable_voice_entry=False,
             web_wake_profile=web_wake_profile,
             web_wake_vm_sha256=web_wake_vm_sha256,
+            keep_awake=bool(getattr(args, "keep_awake", False)),
         )
         planned_json_writes.append((tg_config_path, tg_cfg, f"[OK] Wrote Telegram config (0600): {tg_config_path}"))
 

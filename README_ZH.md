@@ -116,8 +116,12 @@ flowchart LR
    ```bash
    sudo systemctl daemon-reload && sudo systemctl enable --now tg-muse-gateway.service
    # 幂等安全生产部署与升级（强制 --chmod=D755,F644、禁用 --delete、重启前校验 --check 与 preflight）：
-   sudo bash /opt/telegram-muse-bridge/scripts/deploy.sh
+   sudo bash /path/to/reviewed-checkout/scripts/deploy.sh --skip-wechat
    ```
+   升级时请从独立的、已审核的源码目录运行，先加 `--dry-run` 预览。双渠道安装请去掉 `--skip-wechat`。预检通过后，`VERSION` 和 `DEPLOYMENT.json` 记录磁盘源码版本和顶层模块哈希，服务重启结果需单独核对。同步会保留宿主机本地语音扩展模块，并在部署成功后仅保留最近 3 份 `.rollback.*` 回滚快照。已有 systemd 单元需单独更新。
+
+   **跨渠道审批**遵循账号生效的 Telegram 用户白名单。只有一个可接收私聊的用户时自动选择该用户。多人时请在账号中设置 `cross_channel_admin_id`，值为白名单内的正整数用户 ID（未设置时回退到白名单内的 `web_wake_admin_id`）。多人均未指定或仅允许群聊时，不推送跨渠道审批卡并记录告警。
+
    完整手动部署、Web Wake、原生审批与 `/screen` 配置指南见：**[`gadget-gateway/DEPLOY.md`](gadget-gateway/DEPLOY.md)**。
 
 ### 方案 B — 叠加启用微信（iLink）渠道
@@ -166,7 +170,8 @@ Mode 1 完整文档见 [`docs/MODE1_IN_VM_GUIDE.md`](docs/MODE1_IN_VM_GUIDE.md)�
 | :--- | :---: | :--- |
 | `/status` | 否 | 查看唤醒/休眠状态、当前会话与空闲休眠倒计时 |
 | `/sleep` | 否 | 立即休眠断开连接（有运行中任务或待处理原生审批时自动拦截） |
-| `/keepawake [on\|off\|default]` | 开启时 | 常驻在线模式：保持预热不自动休眠*（若叠加 `web_wake_profile`，云端挂起时会自动拉起 Chromium 重新唤醒，请注意云端配额与资源开销）* |
+| `/ping` | 否 | 延迟测速：检测 Telegram API 与 Muse 连接往返延迟、当前模式与网关运行时长（不会唤醒休眠 VM） |
+| `/keepawake [daemon\|on\|off\|default]` | `on` 时主动唤醒；`daemon` 仅保活进程 | 常驻模式：`daemon`（推荐）仅保持 `musegadget` 被动运行，云端 VM 主动醒来后 ≤60s 自动上线，不后台拉起 Web Wake/Chromium，且带连续 401/配对失效自动熔断停机保护；`on` 会主动预热*（若叠加 `web_wake_profile`，云端挂起时会自动拉起 Chromium 重新唤醒，请注意云端配额与资源开销）* |
 | `/new` | 否 | 新建一个隔离侧会话（`UUIDv5`） |
 | `/main` | 否 | 切回 Muse 主对话 |
 | `/sessions` | 否 | 列出侧会话（`/use <序号>` 切换，`/rename <序号> <名称>` 命名） |
@@ -266,3 +271,7 @@ PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_socket_io.py        
 ## License
 
 MIT — 详见 [LICENSE](LICENSE)。
+
+## 双渠道运维
+
+参见[非 root 服务配置生成、历史断档复核与部署回滚](docs/isolated-operations.md)。隔离模式需要单独生成和审核服务单元，升级源码不会自动切换生产用户。

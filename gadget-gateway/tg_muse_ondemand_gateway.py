@@ -29,6 +29,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import signal
 import ssl
 import stat
@@ -47,9 +48,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from approval_cards import ApprovalCards
 from muse_delivery import (
     DEFAULT_NO_EVENT_STALE_SEC,
     DEFAULT_TURN_MAX_SEC,
+    MAX_MEDIA_ATTACHMENTS_PER_TURN,
     MediaAttachment,
     SubscriptionHub,
     StaleCallbackClaim,
@@ -70,10 +73,10 @@ from muse_native_approvals import (
 )
 from muse_turn_driver import TurnDriver
 from muse_web_bridge import (
-    DEFAULT_WORKSPACE_FILE_MAX_BYTES,
     HARD_WORKSPACE_FILE_MAX_BYTES,
     capture_browser_screenshot,
     fetch_workspace_file,
+    fetch_workspace_files,
     list_native_approvals,
     open_browser_watch_session,
     submit_native_approval,
@@ -162,6 +165,7 @@ from tg_api import (
 log = logging.getLogger("tg_muse_gateway")
 
 MAX_INBOX_BYTES = 20 * 1024 * 1024  # Telegram Bot API getFile hard limit
+DEFAULT_TG_CLOUD_MEDIA_MAX_BYTES = min(HARD_WORKSPACE_FILE_MAX_BYTES, 49 * 1024 * 1024)
 DEFAULT_INBOX_ACCOUNT_QUOTA_BYTES = 200 * 1024 * 1024
 DEFAULT_INBOX_GLOBAL_QUOTA_BYTES = 1024 * 1024 * 1024
 DEFAULT_INBOX_DIR = "/var/lib/tg-muse-inbox"
@@ -218,8 +222,74 @@ DEFAULT_AMBIENT_WINDOW_SECS = 86400
 DEFAULT_WAKE_TIMEOUT_SEC = 600  # Muse cloud VM cold start takes 2-10 minutes after suspension
 WAKE_PROGRESS_SEC = 30.0        # how often the wake notice is refreshed while waiting
 CALLBACK_CLAIM_RENEW_SEC = 60.0  # independent of slow Telegram redelivery batches
+WAKE_FAST_POLL_SEC = 0.2          # socket probe interval right after starting the unit
+WAKE_FAST_POLL_WINDOW_SEC = 20.0  # fast polling window before falling back to 1s
+ON_RECORD_TIMEOUT_SEC = 20.0      # per-invocation cap for hooks.on_record_script
+ON_RECORD_DRAIN_SEC = 25.0        # shutdown grace for in-flight on_record hooks
+ON_RECORD_MAX_CONCURRENT = 4      # max concurrent on_record hook subprocesses
+ON_RECORD_MAX_PENDING = 64        # upper bound on queued/running background hook tasks
 KEEP_AWAKE_RETRY_BASE_SEC = 30.0   # first retry delay after a failed always-on prewarm
 KEEP_AWAKE_RETRY_MAX_SEC = 600.0   # cap for the exponential prewarm backoff
+KEEP_AWAKE_OFF = "off"
+KEEP_AWAKE_DAEMON = "daemon"
+KEEP_AWAKE_ALWAYS = "always"
+DAEMON_AUTH_CHECK_INTERVAL_SEC = 30.0
+DAEMON_AUTH_REJECT_THRESHOLD = 3
+_SAFE_SYSTEMD_UNIT_RE = re.compile(r"^[A-Za-z0-9@_.:-]+$")
+DEFAULT_MAX_CLOUD_MEDIA_PER_TURN = 6  # cap automatic cloud media fetches per turn
+
+
+def _parse_keep_awake_mode(raw: Any, label: str) -> str:
+    if isinstance(raw, bool):
+        return KEEP_AWAKE_ALWAYS if raw else KEEP_AWAKE_OFF
+    if isinstance(raw, str) and raw == KEEP_AWAKE_DAEMON:
+        return KEEP_AWAKE_DAEMON
+    raise ValueError(f"{label}: keep_awake must be a boolean or 'daemon'")
+
+
+def classify_daemon_auth_logs(
+    log_text: str,
+    *,
+    auth_reject_threshold: int = DAEMON_AUTH_REJECT_THRESHOLD,
+) -> tuple[bool, str]:
+    """Classify recent ``musegadget`` journal output for auth-rejection circuit breaking.
+
+    Counts one rejection per failed attempt (never double-counting ``HTTP 401`` paired
+    with ``session ended: auth_rejected``), resets on healthy registration/handshake
+    markers, and trips immediately on revoked/missing pairing.
+    """
+    threshold = max(1, int(auth_reject_threshold))
+    consecutive = 0
+    last_reason = ""
+    for raw_line in (log_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "registered with the Muse" in line or "Noise session established" in line:
+            consecutive = 0
+            last_reason = ""
+            continue
+        if (
+            "pairing revoked" in line
+            or "pairing removed" in line
+            or "not paired; run" in line
+        ):
+            return True, "pairing_revoked"
+        if "session ended: auth_rejected" in line:
+            last_reason = "auth_rejected"
+            consecutive += 1
+        elif "session ended: forbidden" in line:
+            last_reason = "forbidden"
+            consecutive += 1
+        elif "token refresh rejected" in line:
+            last_reason = "token_refresh_rejected"
+            consecutive += 1
+        elif "device token rejected by the API" in line:
+            last_reason = "device_token_rejected"
+            consecutive += 1
+    if consecutive >= threshold:
+        return True, f"{last_reason} ({consecutive}x)"
+    return False, ""
 
 
 @dataclass
@@ -231,9 +301,13 @@ class AccountConfig:
     idle_timeout_sec: int = 600
     wake_timeout_sec: int = DEFAULT_WAKE_TIMEOUT_SEC
     reply_timeout_sec: int = 300
-    # Always-on mode: never auto-sleep and proactively keep the Muse connection warm,
-    # so replies start instantly instead of waiting for a cold start.
+    # Keep-awake mode:
+    # - "off" / False: on-demand start, idle-stop after idle_timeout_sec.
+    # - "daemon": keep musegadget running passively so cloud-woken VMs auto-connect,
+    #   without background ensure_awake()/Web Wake Chrome launches.
+    # - "always" / True: keep musegadget running and proactively prewarm via ensure_awake().
     keep_awake: bool = False
+    keep_awake_mode: str = ""
     use_side_chat: bool = False
     notify_on_wake: bool = True
     parse_mode: str = "HTML"
@@ -247,6 +321,7 @@ class AccountConfig:
     web_wake_profile: str | None = None
     web_wake_vm_sha256: str = ""
     web_wake_admin_id: int | None = None
+    cross_channel_admin_id: int | None = None
     allowed_users: set[int] | None = None
     allowed_chats: set[int] | None = None
     allow_legacy_text_approvals: bool | None = None
@@ -258,6 +333,16 @@ class AccountConfig:
     enable_streaming_replies: bool | None = None
     stream_edit_interval_sec: float | None = None
     stt: Any = None
+
+    def __post_init__(self) -> None:
+        if not self.keep_awake_mode:
+            self.keep_awake_mode = KEEP_AWAKE_ALWAYS if self.keep_awake else KEEP_AWAKE_OFF
+        elif self.keep_awake_mode == KEEP_AWAKE_ALWAYS:
+            self.keep_awake = True
+        elif self.keep_awake_mode not in (KEEP_AWAKE_OFF, KEEP_AWAKE_DAEMON):
+            raise ValueError(
+                f"Account {self.name}: invalid keep_awake_mode {self.keep_awake_mode!r}"
+            )
 
     def get_start_cmd(self) -> list[str]:
         return self.start_cmd or ["systemctl", "start", self.systemd_unit]
@@ -296,7 +381,8 @@ class GatewayConfig:
     enable_browser_screenshots: bool = False
     enable_live_browser_preview: bool = False
     enable_cloud_media_forwarding: bool = False
-    max_cloud_media_bytes: int = DEFAULT_WORKSPACE_FILE_MAX_BYTES
+    max_cloud_media_bytes: int = DEFAULT_TG_CLOUD_MEDIA_MAX_BYTES
+    max_cloud_media_per_turn: int = DEFAULT_MAX_CLOUD_MEDIA_PER_TURN
     live_preview_interval_sec: float = 5.0
     live_preview_max_duration_sec: int = 60
     web_control_python: str | None = None
@@ -448,7 +534,7 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
     global_enable_cloud_media = raw_global_cloud_media
     raw_max_cloud_media = raw.get(
         "max_cloud_media_bytes",
-        defaults.get("max_cloud_media_bytes", DEFAULT_WORKSPACE_FILE_MAX_BYTES),
+        defaults.get("max_cloud_media_bytes", DEFAULT_TG_CLOUD_MEDIA_MAX_BYTES),
     )
     if isinstance(raw_max_cloud_media, bool):
         raise ValueError("max_cloud_media_bytes must be a positive integer")
@@ -461,6 +547,17 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
     # Clamp Telegram upload limit to 49 MiB so multipart boundaries never trigger HTTP 413.
     tg_hard_media_cap = min(HARD_WORKSPACE_FILE_MAX_BYTES, 49 * 1024 * 1024)
     max_cloud_media_bytes = max(1024 * 1024, min(tg_hard_media_cap, parsed_max_cloud_media))
+    raw_max_cloud_media_per_turn = raw.get(
+        "max_cloud_media_per_turn",
+        defaults.get("max_cloud_media_per_turn", DEFAULT_MAX_CLOUD_MEDIA_PER_TURN),
+    )
+    if (
+        isinstance(raw_max_cloud_media_per_turn, bool)
+        or not isinstance(raw_max_cloud_media_per_turn, int)
+        or raw_max_cloud_media_per_turn <= 0
+    ):
+        raise ValueError("max_cloud_media_per_turn must be a positive integer")
+    max_cloud_media_per_turn = min(MAX_MEDIA_ATTACHMENTS_PER_TURN, raw_max_cloud_media_per_turn)
     global_enable_streaming = bool(
         raw.get(
             "enable_streaming_replies",
@@ -563,6 +660,11 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         allowed_chat_ids_by_account[name] = set(eff_chats)
         profile = item.get("web_wake_profile")
         binding = item.get("web_wake_vm_sha256", "")
+        recipient = item.get("cross_channel_admin_id")
+        if recipient is not None and (
+            type(recipient) is not int or recipient <= 0 or recipient not in eff_users
+        ):
+            raise ValueError("cross_channel_admin_id must be an allowed private user")
         admin = item.get("web_wake_admin_id")
         cookie = item.get("web_wake_cookie_file") or None
         if profile:
@@ -589,9 +691,15 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         item_enable_streaming = item.get("enable_streaming_replies")
         item_stream_interval = item.get("stream_edit_interval_sec")
         item_stt = _parse_stt_config(item["stt"]) if "stt" in item and item["stt"] is not None else None
-        item_keep_awake = item.get("keep_awake", defaults.get("keep_awake", False))
-        if not isinstance(item_keep_awake, bool):
-            raise ValueError(f"Account {name}: keep_awake must be a boolean")
+        default_keep_awake_mode = _parse_keep_awake_mode(
+            defaults.get("keep_awake", False), "defaults"
+        )
+        if "keep_awake" in item:
+            item_keep_awake_mode = _parse_keep_awake_mode(
+                item["keep_awake"], f"Account {name}"
+            )
+        else:
+            item_keep_awake_mode = default_keep_awake_mode
         accounts.append(
             AccountConfig(
                 name=name,
@@ -617,7 +725,8 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
                 use_side_chat=bool(
                     item.get("use_side_chat", defaults.get("use_side_chat", False))
                 ),
-                keep_awake=item_keep_awake,
+                keep_awake=(item_keep_awake_mode == KEEP_AWAKE_ALWAYS),
+                keep_awake_mode=item_keep_awake_mode,
                 notify_on_wake=bool(
                     item.get("notify_on_wake", defaults.get("notify_on_wake", True))
                 ),
@@ -634,6 +743,7 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
                 web_wake_profile=profile,
                 web_wake_vm_sha256=binding,
                 web_wake_admin_id=admin,
+                cross_channel_admin_id=recipient,
                 web_wake_cookie_file=item.get("web_wake_cookie_file") or None,
                 web_wake_after_sec=max(0, int(item.get("web_wake_after_sec", 15))),
                 allowed_users=acc_allowed_users,
@@ -750,6 +860,7 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         enable_live_browser_preview=global_enable_live_preview,
         enable_cloud_media_forwarding=global_enable_cloud_media,
         max_cloud_media_bytes=max_cloud_media_bytes,
+        max_cloud_media_per_turn=max_cloud_media_per_turn,
         live_preview_interval_sec=live_preview_interval,
         live_preview_max_duration_sec=live_preview_max_duration,
         web_control_python=(str(raw.get("web_control_python") or "").strip() or None),
@@ -867,20 +978,35 @@ class AccountRuntime:
 
     web_alert_at: float = 0
 
-    # Always-on state. ``keep_awake_override`` is set by /keepawake at runtime and
-    # wins over ``cfg.keep_awake`` until the gateway restarts.
-    keep_awake_override: bool | None = None
+    # Keep-awake state. ``keep_awake_override`` is set by /keepawake at runtime and
+    # wins over ``cfg.keep_awake_mode`` until the gateway restarts.
+    keep_awake_override: bool | str | None = None
     keep_awake_holder: str | None = None
     keep_awake_task: "asyncio.Task[Any] | None" = None
     keep_awake_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     keep_awake_failures: int = 0
     keep_awake_retry_at: float = 0.0
+    daemon_circuit_tripped: bool = False
+    daemon_circuit_reason: str = ""
+    daemon_monitor_since_wall: float = field(default_factory=time.time)
+    daemon_auth_check_at: float = 0.0
+
+    @property
+    def keep_awake_mode(self) -> str:
+        if self.daemon_circuit_tripped:
+            return KEEP_AWAKE_OFF
+        ov = self.keep_awake_override
+        if ov is None:
+            return self.cfg.keep_awake_mode
+        if ov is True or ov == KEEP_AWAKE_ALWAYS:
+            return KEEP_AWAKE_ALWAYS
+        if ov == KEEP_AWAKE_DAEMON:
+            return KEEP_AWAKE_DAEMON
+        return KEEP_AWAKE_OFF
 
     @property
     def keep_awake(self) -> bool:
-        if self.keep_awake_override is not None:
-            return self.keep_awake_override
-        return bool(self.cfg.keep_awake)
+        return self.keep_awake_mode != KEEP_AWAKE_OFF
 
     async def _web_fallback(self, cookie_file: str | None) -> None:
         self.web_waking = True
@@ -1080,7 +1206,9 @@ class AccountRuntime:
                 if ((self.cfg.web_wake_profile or self.cfg.web_wake_cookie_file) and fallback is None
                         and now - started >= self.cfg.web_wake_after_sec):
                     fallback = asyncio.create_task(self._web_fallback(self.cfg.web_wake_cookie_file))
-                await asyncio.sleep(min(1.0, deadline - now))
+                # Poll fast while a warm unit is most likely to come up, then back off.
+                poll = WAKE_FAST_POLL_SEC if now - started < WAKE_FAST_POLL_WINDOW_SEC else 1.0
+                await asyncio.sleep(min(poll, deadline - now))
         finally:
             if fallback is not None:
                 fallback.cancel()
@@ -1232,6 +1360,7 @@ class TelegramNotifier:
         cancel_callback_data: str | None = None,
         draft_id: int | None = None,
         cloud_media_handler: Any = None,
+        cloud_media_batch_handler: Any = None,
     ) -> None:
         self.rt = rt
         self.chat_id = chat_id
@@ -1242,6 +1371,7 @@ class TelegramNotifier:
         self.cancel_callback_data = cancel_callback_data
         self.draft_id = int(draft_id) if draft_id else (secrets.randbelow(2**31 - 1) + 1)
         self.cloud_media_handler = cloud_media_handler
+        self.cloud_media_batch_handler = cloud_media_batch_handler
         self._status_text = ""
         self._using_status_for_stream = False
         self._last_preview_text = ""
@@ -1440,11 +1570,33 @@ class TelegramNotifier:
         )
         return True
 
+    async def publish_cloud_media_batch(
+        self,
+        items: list[tuple[str, MediaAttachment]],
+        *,
+        on_delivered: Any,
+        is_cancelled: Any = None,
+    ) -> None:
+        if self.cloud_media_batch_handler is not None:
+            await self.cloud_media_batch_handler(
+                items,
+                on_delivered=on_delivered,
+                is_cancelled=is_cancelled,
+            )
+            return
+        for media_id, att in items:
+            if callable(is_cancelled) and is_cancelled():
+                return
+            ok = await self.publish_cloud_media(att)
+            if ok is not False:
+                on_delivered(media_id, att)
 
-class Gateway:
+
+class Gateway(ApprovalCards):
     def __init__(self, cfg: GatewayConfig) -> None:
         self.cfg = cfg
         self.stop_event = asyncio.Event()
+        self.started_at = time.monotonic()
         self.runtimes: list[AccountRuntime] = []
         self.offsets: dict[str, int] = {}
         self._confirmed: dict[str, int] = {}
@@ -1463,6 +1615,7 @@ class Gateway:
         self._capture_browser_screenshot = capture_browser_screenshot
         self._open_browser_watch_session = open_browser_watch_session
         self._fetch_workspace_file = fetch_workspace_file
+        self._fetch_workspace_files = fetch_workspace_files
         self._transcribe_audio = transcribe_audio
         self.alert_store: Any = None
         self.scheduler_store: Any = None
@@ -1470,6 +1623,9 @@ class Gateway:
         self.session_locks: dict[str, asyncio.Lock] = {}
         self._callback_claims: dict[tuple[str, str], str] = {}
         self._handler_tasks: set[asyncio.Task] = set()
+        # Fire-and-forget work (e.g. on_record hooks) that must outlive its caller.
+        self._background_tasks: set[asyncio.Task] = set()
+        self._on_record_sem: asyncio.Semaphore | None = None
         self._active_watches: dict[tuple[str, int, int | None], dict[str, Any]] = {}
         self._watch_tokens: dict[str, tuple[str, int, int | None]] = {}
         self._active_turns: dict[tuple[str, int, int | None], dict[str, Any]] = {}
@@ -1705,22 +1861,129 @@ class Gateway:
             float(self.cfg.watchdog_interval_sec) * 3.0,
         )
 
-    async def _maintain_keep_awake(self, rt: AccountRuntime) -> None:
-        """Hold the cross-channel keep_awake lease and keep the Muse connection warm.
+    async def _read_unit_recent_logs(self, rt: AccountRuntime, *, since_wall: float) -> str:
+        """Read bounded recent journalctl lines for a systemd-managed musegadget unit."""
+        if (
+            rt.cfg.start_cmd is not None
+            or not _SAFE_SYSTEMD_UNIT_RE.fullmatch(rt.cfg.systemd_unit)
+            or shutil.which("journalctl") is None
+        ):
+            return ""
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "journalctl",
+                "--no-pager",
+                "--output=cat",
+                "-u",
+                rt.cfg.systemd_unit,
+                "--since",
+                f"@{int(max(0, since_wall))}",
+                "-n",
+                "80",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            assert proc.stdout is not None
+            buf = bytearray()
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 5.0
+            while len(buf) < 65536:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                chunk = await asyncio.wait_for(
+                    proc.stdout.read(min(8192, 65536 - len(buf))),
+                    timeout=remaining,
+                )
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+            if proc.returncode != 0:
+                return ""
+            return buf.decode("utf-8", "replace")
+        except Exception:
+            return ""
+        finally:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+                except Exception:
+                    pass
 
-        Called from the idle watchdog on every tick. The lease is what stops the
-        WeChat bridge (and any other process sharing the ledger) from sleeping the
-        unit; the prewarm task is what removes the cold-start delay for the next
-        message. Failed prewarms back off exponentially so a suspended VM that
-        needs a manual login is not hammered.
+    async def _trip_daemon_circuit_breaker_locked(
+        self, rt: AccountRuntime, reason: str
+    ) -> None:
+        """Trip the auth circuit breaker, release lease FIRST, stop unit, and alert admin."""
+        rt.daemon_circuit_tripped = True
+        rt.daemon_circuit_reason = reason
+        # Release LEASE_KEEP_AWAKE before sleep_now() so our own lease never blocks stopping.
+        await self._release_keep_awake_locked(rt)
+        try:
+            await rt.sleep_now(reason=f"auth circuit breaker: {reason}")
+        except Exception:
+            log.warning("[%s] circuit breaker failed to stop unit", rt.cfg.name, exc_info=True)
+        log.error(
+            "[%s] keep_awake auth circuit breaker TRIPPED (%s); stopped %s and paused keep_awake",
+            rt.cfg.name,
+            reason,
+            rt.cfg.systemd_unit,
+        )
+        admin_id = self._admin_chat_id_for(rt)
+        if admin_id is not None and rt.tg is not None:
+            try:
+                await rt.tg.send_message(
+                    admin_id,
+                    f"🛑 Muse「{rt.cfg.name}」触发鉴权异常熔断（{reason}）。\n"
+                    f"已自动停止 {rt.cfg.systemd_unit} 并暂停常驻模式，避免继续重试触发风控。\n"
+                    "请检查账号登录/配对状态，确认恢复后再发送 /keepawake daemon 或 /keepawake default 重新启用。",
+                )
+            except Exception:
+                log.warning("[%s] failed to send circuit breaker admin alert", rt.cfg.name)
+
+    async def _maintain_keep_awake(self, rt: AccountRuntime) -> None:
+        """Hold the cross-channel keep_awake lease and maintain the selected mode.
+
+        - ``daemon``: keep the ``musegadget`` unit running passively so cloud-woken VMs
+          auto-connect without calling ``ensure_awake()`` or Web Wake Chromium.
+        - ``always``: hold the lease and proactively prewarm via ``ensure_awake()``.
+        Both modes run a bounded auth-rejection circuit breaker on running-but-not-ready
+        units so revoked/401 accounts never spin retrying forever.
         """
         async with rt.keep_awake_lock:
             lease_store = rt.lease_store or self.lease_store
-            if not rt.keep_awake:
+            mode = rt.keep_awake_mode
+            if mode == KEEP_AWAKE_OFF:
                 await self._release_keep_awake_locked(rt)
                 rt.keep_awake_failures = 0
                 rt.keep_awake_retry_at = 0.0
                 return
+
+            now_mono = time.monotonic()
+            if now_mono >= rt.daemon_auth_check_at:
+                rt.daemon_auth_check_at = now_mono + DAEMON_AUTH_CHECK_INTERVAL_SEC
+                try:
+                    active = await rt.is_service_active()
+                except Exception:
+                    active = False
+                if active:
+                    try:
+                        ready, _ = await rt.sock.probe_ready()
+                    except Exception:
+                        ready = False
+                    if not ready:
+                        since_wall = max(rt.daemon_monitor_since_wall, time.time() - 600.0)
+                        logs = await self._read_unit_recent_logs(rt, since_wall=since_wall)
+                        tripped, reason = classify_daemon_auth_logs(logs)
+                        if tripped:
+                            await self._trip_daemon_circuit_breaker_locked(rt, reason)
+                            return
+
             ttl_sec = self._keep_awake_lease_ttl_sec()
             if lease_store is not None:
                 held = False
@@ -1745,7 +2008,7 @@ class Gateway:
                             holder_id=rt.keep_awake_holder or uuid.uuid4().hex,
                             channel=rt.channel,
                             ttl_sec=ttl_sec,
-                            metadata={"source": "keep_awake"},
+                            metadata={"source": "keep_awake", "mode": mode},
                         )
                     except Exception:
                         log.warning("[%s] keep_awake lease acquire failed", rt.cfg.name, exc_info=True)
@@ -1756,7 +2019,80 @@ class Gateway:
                 return
             if time.monotonic() < rt.keep_awake_retry_at:
                 return
-            rt.keep_awake_task = asyncio.create_task(self._keep_awake_prewarm(rt))
+            if mode == KEEP_AWAKE_DAEMON:
+                rt.keep_awake_task = asyncio.create_task(self._keep_awake_daemon_ensure(rt))
+            else:
+                rt.keep_awake_task = asyncio.create_task(self._keep_awake_prewarm(rt))
+
+    async def _keep_awake_daemon_ensure(self, rt: AccountRuntime) -> None:
+        """Keep ``musegadget`` running passively without ever invoking ``ensure_awake()``."""
+        try:
+            active = await rt.is_service_active()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            rt.keep_awake_failures += 1
+            delay = min(
+                KEEP_AWAKE_RETRY_MAX_SEC,
+                KEEP_AWAKE_RETRY_BASE_SEC * (2 ** (rt.keep_awake_failures - 1)),
+            )
+            rt.keep_awake_retry_at = time.monotonic() + delay
+            log.warning(
+                "[%s] keep_awake=daemon status probe failed (%s); retry in %ds",
+                rt.cfg.name,
+                type(exc).__name__,
+                int(delay),
+            )
+            return
+        if active:
+            try:
+                ready, name = await rt.sock.probe_ready()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                ready, name = False, None
+            rt.awake = ready
+            if ready and name:
+                rt.muse_name = name
+            if (
+                ready
+                and rt.hub is not None
+                and (self._native_approvals_enabled(rt) or self._native_approval_notices_enabled(rt))
+            ):
+                try:
+                    rt.hub.get(None)
+                except Exception:
+                    log.debug("[%s] keep_awake=daemon hub attach failed", rt.cfg.name, exc_info=True)
+            rt.keep_awake_failures = 0
+            rt.keep_awake_retry_at = 0.0
+            return
+        try:
+            rc, _, err = await rt._run_cmd(rt.cfg.get_start_cmd(), timeout=20.0)
+            if rc != 0:
+                raise RuntimeError(f"start_cmd rc={rc}: {err}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            rt.keep_awake_failures += 1
+            delay = min(
+                KEEP_AWAKE_RETRY_MAX_SEC,
+                KEEP_AWAKE_RETRY_BASE_SEC * (2 ** (rt.keep_awake_failures - 1)),
+            )
+            rt.keep_awake_retry_at = time.monotonic() + delay
+            log.warning(
+                "[%s] keep_awake=daemon start failed (%s); retry in %ds",
+                rt.cfg.name,
+                exc,
+                int(delay),
+            )
+            return
+        rt.keep_awake_failures = 0
+        rt.keep_awake_retry_at = 0.0
+        log.info(
+            "[%s] keep_awake=daemon: started %s (passive mode, no Web Wake)",
+            rt.cfg.name,
+            rt.cfg.systemd_unit,
+        )
 
     async def _keep_awake_prewarm(self, rt: AccountRuntime) -> None:
         try:
@@ -1810,10 +2146,66 @@ class Gateway:
         async with rt.keep_awake_lock:
             await self._release_keep_awake_locked(rt)
 
+    @staticmethod
+    def _fmt_duration(seconds: float) -> str:
+        seconds = int(max(0, seconds))
+        days, rem = divmod(seconds, 86400)
+        hours, rem = divmod(rem, 3600)
+        minutes, secs = divmod(rem, 60)
+        if days:
+            return f"{days}天{hours}小时"
+        if hours:
+            return f"{hours}小时{minutes}分"
+        if minutes:
+            return f"{minutes}分{secs}秒"
+        return f"{secs}秒"
+
+    async def _build_ping_text(self, rt: AccountRuntime) -> str:
+        """Latency probe for /ping. Never wakes Muse: it only probes an already-running unit."""
+        t0 = time.monotonic()
+        try:
+            await rt.tg.get_me()
+            tg_line = f"✅ {int((time.monotonic() - t0) * 1000)} ms"
+        except Exception as exc:
+            tg_line = f"❌ {type(exc).__name__}"
+        try:
+            active = await rt.is_service_active()
+        except Exception:
+            active = False
+        if active:
+            t1 = time.monotonic()
+            ready, name = await rt.sock.probe_ready()
+            ms = int((time.monotonic() - t1) * 1000)
+            if ready:
+                muse_line = f"✅ {ms} ms ({name or rt.cfg.name})"
+            elif rt.keep_awake_mode == KEEP_AWAKE_DAEMON:
+                muse_line = f"🟡 被动常驻中（等待云端 VM 唤醒或发消息唤醒，{ms} ms）"
+            else:
+                muse_line = f"🟡 服务运行中，尚未就绪（{ms} ms）"
+        else:
+            muse_line = "💤 已休眠（发消息自动唤醒）"
+        if rt.daemon_circuit_tripped:
+            mode = f"🛑 熔断暂停（{rt.daemon_circuit_reason}）"
+        elif rt.keep_awake_mode == KEEP_AWAKE_DAEMON:
+            mode = "🔌 被动常驻（仅保持 musegadget 运行，不主动唤醒云端 VM）"
+        elif rt.keep_awake_mode == KEEP_AWAKE_ALWAYS:
+            mode = "⚡ 常驻在线（主动预热）"
+        else:
+            mode = f"按需唤醒（空闲 {rt.cfg.idle_timeout_sec}s 休眠）"
+        return (
+            f"🏓 Pong · {rt.cfg.name}\n"
+            f"Telegram API：{tg_line}\n"
+            f"Muse 连接：{muse_line}\n"
+            f"模式：{mode}\n"
+            f"网关运行时长：{self._fmt_duration(time.monotonic() - self.started_at)}\n"
+            f"进行中的回复：{rt.in_flight}"
+        )
+
     def _build_bot_commands(self, rt: AccountRuntime) -> list[dict[str, str]]:
         """Build the per-account native Telegram '/' menu matching enabled features."""
         commands = [
             {"command": "status", "description": "查看 Muse 唤醒/休眠状态与会话"},
+            {"command": "ping", "description": "测速：Telegram 与 Muse 连接延迟（不唤醒）"},
             {"command": "sleep", "description": "立即休眠并断开 Muse 连接"},
             {"command": "cancel", "description": "取消当前进行中的回复跟踪"},
             {"command": "sessions", "description": "查看所有侧会话列表"},
@@ -1821,7 +2213,7 @@ class Gateway:
             {"command": "new", "description": "新建一个隔离侧会话"},
             {"command": "rename", "description": "给指定侧会话重命名"},
             {"command": "main", "description": "切回 Muse 主对话"},
-            {"command": "keepawake", "description": "常驻在线模式：on / off / default"},
+            {"command": "keepawake", "description": "常驻模式：daemon / on / off / default"},
         ]
         if self._native_approvals_enabled(rt) or self._native_approval_notices_enabled(rt):
             commands.append(
@@ -1844,7 +2236,7 @@ class Gateway:
             "use": "/use <序号> — 切换到指定侧会话（0 = 主对话）",
             "rename": "/rename <序号> <名称> — 给侧会话起名",
             "watch": "/watch [秒数] — 低帧率原地实时预览云端浏览器（默认30秒）",
-            "keepawake": "/keepawake [on|off|default] — 常驻在线：不自动休眠，消息秒回",
+            "keepawake": "/keepawake [daemon|on|off|default] — 常驻模式（daemon=被动等 VM 醒，推荐；on=主动预热）",
         }
         cmd_lines = [
             usage_overrides.get(c["command"], f"/{c['command']} — {c['description']}")
@@ -2041,7 +2433,7 @@ class Gateway:
         eff_users, _ = self._effective_acl(rt)
         admin_id = self._parse_int_id(rt.cfg.web_wake_admin_id)
         if admin_id is not None and admin_id > 0:
-            if not eff_users or admin_id in eff_users:
+            if admin_id in eff_users:
                 return admin_id
             log.warning(
                 "[%s] Ignoring web_wake_admin_id=%s not in allowed_user_ids",
@@ -2186,7 +2578,7 @@ class Gateway:
             )
             return True
 
-        max_bytes = int(getattr(self.cfg, "max_cloud_media_bytes", DEFAULT_WORKSPACE_FILE_MAX_BYTES))
+        max_bytes = int(getattr(self.cfg, "max_cloud_media_bytes", DEFAULT_TG_CLOUD_MEDIA_MAX_BYTES))
         if att.byte_len > max_bytes:
             limit_mb = max(1, max_bytes // (1024 * 1024))
             await rt.tg.send_message(
@@ -2233,6 +2625,17 @@ class Gateway:
             )
             return True
 
+        return await self._upload_cloud_media_bytes(rt, chat_id, thread_id, reply_to, att, raw)
+
+    async def _upload_cloud_media_bytes(
+        self,
+        rt: AccountRuntime,
+        chat_id: int,
+        thread_id: int | None,
+        reply_to: int | None,
+        att: MediaAttachment,
+        raw: bytes,
+    ) -> bool:
         caption = (
             f"📎 {att.label}"
             if att.label and att.label != att.filename
@@ -2271,6 +2674,7 @@ class Gateway:
                             caption=caption,
                             reply_to_message_id=reply_to,
                             thread_id=thread_id,
+                            timeout=120.0,
                         )
                     else:
                         raise
@@ -2308,6 +2712,7 @@ class Gateway:
                             caption=caption,
                             reply_to_message_id=reply_to,
                             thread_id=thread_id,
+                            timeout=120.0,
                         )
                     else:
                         raise
@@ -2320,6 +2725,7 @@ class Gateway:
                     caption=caption,
                     reply_to_message_id=reply_to,
                     thread_id=thread_id,
+                    timeout=120.0,
                 )
             return True
         except Exception as exc:
@@ -2335,6 +2741,179 @@ class Gateway:
                 thread_id=thread_id,
             )
             return True
+
+    async def _deliver_cloud_media_batch(
+        self,
+        rt: AccountRuntime,
+        chat_id: int,
+        thread_id: int | None,
+        reply_to: int | None,
+        items: list[tuple[str, MediaAttachment]],
+        *,
+        on_delivered: Any,
+        is_cancelled: Any = None,
+    ) -> None:
+        if not items:
+            return
+        if (
+            not self._cloud_media_forwarding_enabled(rt)
+            or not rt.cfg.web_wake_profile
+            or not rt.cfg.web_wake_vm_sha256
+        ):
+            if len(items) <= 2:
+                for media_id, att in items:
+                    if callable(is_cancelled) and is_cancelled():
+                        return
+                    await rt.tg.send_message(
+                        chat_id,
+                        format_media_fallback_notice(att),
+                        reply_to_message_id=reply_to,
+                        thread_id=thread_id,
+                    )
+                    on_delivered(media_id, att)
+            else:
+                sample = "、".join(
+                    (att.filename or att.sandbox_path.rsplit("/", 1)[-1])
+                    for _, att in items[:3]
+                )
+                suffix = " 等" if len(items) > 3 else ""
+                await rt.tg.send_message(
+                    chat_id,
+                    f"📎 Muse 附带了 {len(items)} 个云端媒体文件（未启用直传：{sample}{suffix}），可回复让 Muse 生成临时下载链接。",
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
+                )
+                for media_id, att in items:
+                    on_delivered(media_id, att)
+            return
+
+        max_bytes = int(getattr(self.cfg, "max_cloud_media_bytes", DEFAULT_TG_CLOUD_MEDIA_MAX_BYTES))
+        per_turn_cap = max(
+            1,
+            min(
+                MAX_MEDIA_ATTACHMENTS_PER_TURN,
+                int(getattr(self.cfg, "max_cloud_media_per_turn", DEFAULT_MAX_CLOUD_MEDIA_PER_TURN)),
+            ),
+        )
+        eligible: list[tuple[str, MediaAttachment]] = []
+        limit_mb = max(1, max_bytes // (1024 * 1024))
+        for media_id, att in items:
+            if callable(is_cancelled) and is_cancelled():
+                return
+            if att.byte_len > max_bytes:
+                await rt.tg.send_message(
+                    chat_id,
+                    format_media_fallback_notice(att, reason=f"文件超过直传上限 {limit_mb} MB"),
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
+                )
+                on_delivered(media_id, att)
+            else:
+                eligible.append((media_id, att))
+
+        to_fetch = eligible[:per_turn_cap]
+        overflow = eligible[per_turn_cap:]
+
+        if to_fetch:
+            # Backward-compat guard for callers/tests patching only self._fetch_workspace_file.
+            if (
+                self._fetch_workspace_file is not fetch_workspace_file
+                and self._fetch_workspace_files is fetch_workspace_files
+            ):
+                for media_id, att in to_fetch:
+                    if callable(is_cancelled) and is_cancelled():
+                        return
+                    ok = await self._deliver_cloud_media(rt, chat_id, thread_id, reply_to, att)
+                    if ok is not False:
+                        on_delivered(media_id, att)
+            else:
+                extra_kw = {"worker_python": self.cfg.web_control_python} if self.cfg.web_control_python else {}
+                session_notice_sent = False
+
+                async def _on_file(idx: int, raw: bytes | None, meta: dict[str, Any]) -> None:
+                    nonlocal session_notice_sent
+                    media_id, att = to_fetch[idx]
+                    meta_d = meta if isinstance(meta, dict) else {}
+                    code = str(meta_d.get("code") or "unavailable")
+                    if meta_d.get("session_error") and raw is None:
+                        if not session_notice_sent:
+                            session_notice_sent = True
+                            log.warning(
+                                "[%s] Telegram cloud media batch session failed (count=%d code=%s)",
+                                rt.cfg.name,
+                                len(to_fetch),
+                                code,
+                            )
+                            await rt.tg.send_message(
+                                chat_id,
+                                f"📎 Muse 附带了 {len(to_fetch)} 个云端媒体文件，本次直传失败（{code}），可回复让 Muse 生成临时下载链接。",
+                                reply_to_message_id=reply_to,
+                                thread_id=thread_id,
+                            )
+                        on_delivered(media_id, att)
+                        return
+                    if raw is None:
+                        err_type = str(meta_d.get("error_type") or "")
+                        got_bytes = meta_d.get("bytes_received")
+                        attempts = meta_d.get("attempts")
+                        log.warning(
+                            "[%s] Telegram cloud media fetch unavailable (file=%s code=%s error_type=%s bytes=%s attempts=%s)",
+                            rt.cfg.name,
+                            att.filename,
+                            code,
+                            err_type or "-",
+                            got_bytes if got_bytes is not None else "-",
+                            attempts if attempts is not None else "-",
+                        )
+                        await rt.tg.send_message(
+                            chat_id,
+                            format_media_fallback_notice(att, reason=code),
+                            reply_to_message_id=reply_to,
+                            thread_id=thread_id,
+                        )
+                        on_delivered(media_id, att)
+                        return
+                    await self._upload_cloud_media_bytes(rt, chat_id, thread_id, reply_to, att, raw)
+                    on_delivered(media_id, att)
+
+                try:
+                    await self._fetch_workspace_files(
+                        rt.cfg.name,
+                        rt.cfg.web_wake_profile,
+                        rt.cfg.web_wake_vm_sha256,
+                        [att.sandbox_path for _, att in to_fetch],
+                        on_file=_on_file,
+                        max_bytes=max_bytes,
+                        is_cancelled=is_cancelled,
+                        **extra_kw,
+                    )
+                except (PermissionError, FileNotFoundError, OSError, ValueError) as exc:
+                    log.warning("[%s] Cloud media batch fetch failed (%s)", rt.cfg.name, type(exc).__name__)
+                    if not session_notice_sent:
+                        session_notice_sent = True
+                        await rt.tg.send_message(
+                            chat_id,
+                            f"📎 Muse 附带了 {len(to_fetch)} 个云端媒体文件，本次直传失败（{type(exc).__name__}），可回复让 Muse 生成临时下载链接。",
+                            reply_to_message_id=reply_to,
+                            thread_id=thread_id,
+                        )
+                    for media_id, att in to_fetch:
+                        on_delivered(media_id, att)
+
+        if overflow and not (callable(is_cancelled) and is_cancelled()):
+            sample = "、".join(
+                (att.filename or att.sandbox_path.rsplit("/", 1)[-1])
+                for _, att in overflow[:3]
+            )
+            suffix = " 等" if len(overflow) > 3 else ""
+            await rt.tg.send_message(
+                chat_id,
+                f"📎 另有 {len(overflow)} 个云端媒体文件超过单轮直传上限（{per_turn_cap} 个），未自动拉取：{sample}{suffix}。如需下载，请让 Muse 分批发送或生成临时链接。",
+                reply_to_message_id=reply_to,
+                thread_id=thread_id,
+            )
+            for media_id, att in overflow:
+                on_delivered(media_id, att)
 
     @staticmethod
     def _parse_watch_callback_data(data: str) -> tuple[str, str] | None:
@@ -2976,6 +3555,7 @@ class Gateway:
         script = self.cfg.on_record_script
         if not script or not Path(script).is_file():
             return
+        proc: asyncio.subprocess.Process | None = None
         event = {
             "agent_name": rt.cfg.name,
             "chat_id": chat_id,
@@ -2989,21 +3569,85 @@ class Gateway:
             },
         }
         try:
+            subproc_kw: dict[str, Any] = {
+                "stdin": asyncio.subprocess.PIPE,
+                "stdout": asyncio.subprocess.DEVNULL,
+                "stderr": asyncio.subprocess.PIPE,
+            }
+            if os.name == "posix":
+                subproc_kw["start_new_session"] = True
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
                 script,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
+                **subproc_kw,
             )
             _, stderr = await asyncio.wait_for(
                 proc.communicate(json.dumps(event, ensure_ascii=False).encode("utf-8")),
-                timeout=20.0,
+                timeout=ON_RECORD_TIMEOUT_SEC,
             )
             if proc.returncode != 0:
                 log.warning("[%s] on_record_script rc=%d: %s", rt.cfg.name, proc.returncode, stderr.decode("utf-8", "replace")[:200])
-        except Exception as exc:
-            log.warning("[%s] on_record_script failed: %s", rt.cfg.name, exc)
+        except BaseException as exc:
+            # A hung or interrupted hook (and any grandchild processes it spawned)
+            # must never be left running as an orphan.
+            if proc is not None and proc.returncode is None:
+                killed = False
+                if os.name == "posix" and getattr(proc, "pid", None):
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        killed = True
+                    except ProcessLookupError:
+                        killed = True
+                    except OSError:
+                        killed = False
+                if not killed:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except BaseException:
+                    pass
+            if not isinstance(exc, Exception):
+                raise
+            log.warning("[%s] on_record_script failed: %s", rt.cfg.name, str(exc) or type(exc).__name__)
+
+    def _schedule_on_record(
+        self,
+        rt: AccountRuntime,
+        chat_id: int,
+        thread_id: int | None,
+        source_message_id: int,
+        records: Iterable[tuple[str, str]],
+    ) -> asyncio.Task[None] | None:
+        """Run on_record hooks in the background, in order, with a strong task reference.
+
+        Records of one turn run sequentially so the external store always sees the
+        user message before the assistant reply. Concurrency and pending queue depth
+        are bounded so a stalled external hook cannot grow tasks unboundedly.
+        """
+        if len(self._background_tasks) >= ON_RECORD_MAX_PENDING:
+            log.warning(
+                "[%s] Dropping on_record hook task: pending queue limit (%d) reached",
+                rt.cfg.name,
+                ON_RECORD_MAX_PENDING,
+            )
+            return None
+        items = tuple(records)
+        if self._on_record_sem is None:
+            self._on_record_sem = asyncio.Semaphore(ON_RECORD_MAX_CONCURRENT)
+        sem = self._on_record_sem
+
+        async def _run() -> None:
+            async with sem:
+                for role, text in items:
+                    await self._fire_on_record_hook(rt, chat_id, thread_id, source_message_id, role, text)
+
+        task = asyncio.create_task(_run())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
 
     def _inbox_dir_for(self, rt: AccountRuntime) -> Path:
         root = Path(self.cfg.inbox_dir)
@@ -3272,20 +3916,33 @@ class Gateway:
             active = await rt.is_service_active()
             ready, name = await rt.sock.probe_ready() if active else (False, None)
             sid = rt.resolve_session_id(chat_id, thread_id) or "main (主对话)"
-            if ready and rt.keep_awake:
+            if rt.daemon_circuit_tripped:
+                status_line = f"🛑 已熔断暂停（{rt.daemon_circuit_reason}），检查登录/配对后发送 /keepawake daemon 或 /keepawake default 恢复"
+                idle_desc = f"熔断暂停（默认 {rt.cfg.idle_timeout_sec}s 休眠）"
+            elif ready and rt.keep_awake_mode == KEEP_AWAKE_DAEMON:
+                status_line = f"🟢 在线 ({name or rt.cfg.name})，被动常驻模式（仅保持 musegadget 运行，不主动唤醒云端 VM）"
+                idle_desc = "关闭（被动常驻）"
+            elif ready and rt.keep_awake:
                 status_line = f"🟢 在线 ({name or rt.cfg.name})，常驻在线模式（不会自动休眠）"
+                idle_desc = "关闭（常驻在线）"
             elif ready:
                 idle_left = max(0, int(rt.cfg.idle_timeout_sec - (time.monotonic() - rt.last_active_at)))
                 status_line = f"🟢 在线 ({name or rt.cfg.name})，空闲约 {idle_left}s 后自动休眠"
+                idle_desc = f"{rt.cfg.idle_timeout_sec}s"
+            elif active and rt.keep_awake_mode == KEEP_AWAKE_DAEMON:
+                status_line = "🟡 被动常驻中（等待云端 VM 唤醒或发消息唤醒）"
+                idle_desc = "关闭（被动常驻）"
             elif active:
                 status_line = "🟡 服务已启动，正在连接 Muse..."
+                idle_desc = f"{rt.cfg.idle_timeout_sec}s"
             else:
                 status_line = "💤 已休眠（未连接 Muse，发消息自动唤醒）"
+                idle_desc = f"{rt.cfg.idle_timeout_sec}s"
             text = (
                 f"账号：{rt.cfg.name}\n"
                 f"状态：{status_line}\n"
                 f"当前会话：{sid}\n"
-                f"空闲休眠：{'关闭（常驻在线）' if rt.keep_awake else f'{rt.cfg.idle_timeout_sec}s'}"
+                f"空闲休眠：{idle_desc}"
             )
             await rt.tg.send_message(chat_id, text, reply_to_message_id=reply_to, thread_id=thread_id)
             return True
@@ -3309,10 +3966,17 @@ class Gateway:
             )
             return True
 
+        if base_cmd == "/ping":
+            text = await self._build_ping_text(rt)
+            await rt.tg.send_message(chat_id, text, reply_to_message_id=reply_to, thread_id=thread_id)
+            return True
+
         if base_cmd == "/keepawake":
             parts = cmd.split()
             arg = parts[1].strip().lower() if len(parts) > 1 else ""
-            if arg in ("on", "1", "true", "yes"):
+            if arg in ("daemon", "passive"):
+                rt.keep_awake_override = KEEP_AWAKE_DAEMON
+            elif arg in ("on", "always", "1", "true", "yes"):
                 rt.keep_awake_override = True
             elif arg in ("off", "0", "false", "no"):
                 rt.keep_awake_override = False
@@ -3321,17 +3985,32 @@ class Gateway:
             elif arg:
                 await rt.tg.send_message(
                     chat_id,
-                    "用法：/keepawake [on|off|default]",
+                    "用法：/keepawake [daemon|on|off|default]",
                     reply_to_message_id=reply_to,
                     thread_id=thread_id,
                 )
                 return True
             if arg:
+                rt.daemon_circuit_tripped = False
+                rt.daemon_circuit_reason = ""
+                rt.daemon_monitor_since_wall = time.time()
+                rt.daemon_auth_check_at = 0.0
                 rt.keep_awake_retry_at = 0.0
                 rt.keep_awake_failures = 0
                 await self._maintain_keep_awake(rt)
             source = "运行时覆盖" if rt.keep_awake_override is not None else "配置文件 keep_awake"
-            if rt.keep_awake:
+            if rt.daemon_circuit_tripped:
+                reply = (
+                    f"🛑 常驻模式已因鉴权异常熔断暂停（{rt.daemon_circuit_reason}，来源：{source}）。\n"
+                    "请检查账号登录/配对状态，确认恢复后再发送 /keepawake daemon 或 /keepawake default 重新启用。"
+                )
+            elif rt.keep_awake_mode == KEEP_AWAKE_DAEMON:
+                reply = (
+                    f"🔌 被动常驻模式：开启（来源：{source}）\n"
+                    "仅保持 musegadget 运行，不后台主动唤醒云端 VM / 不拉起 Chromium；"
+                    "云端 VM 主动醒来后 ≤60s 自动上线，并带连续鉴权失败熔断保护。"
+                )
+            elif rt.keep_awake_mode == KEEP_AWAKE_ALWAYS:
                 reply = (
                     f"⚡ 常驻在线模式：开启（来源：{source}）\n"
                     "Muse 连接保持预热，不会自动休眠，消息无需等待冷启动。"
@@ -3340,6 +4019,7 @@ class Gateway:
                     reply += (
                         "\n⚠️ 注意：当前账号已启用 Web Wake；当云端 VM 被 Meta 挂起时，"
                         "常驻在线会自动拉起 Chromium 重新唤醒云端 VM，会持续消耗云端配额与本机资源。"
+                        "如需低风险常驻，建议改用 /keepawake daemon。"
                     )
             else:
                 reply = (
@@ -4167,7 +4847,10 @@ class Gateway:
                             # The request is now on disk: a crash from here on is handled
                             # by _resume_open_turns(), so Telegram may forget the update.
                             self._confirm_update(rt.cfg.name, upd_id)
-                            view = TurnView(session_id)
+                            view = TurnView(
+                                session_id,
+                                allow_inline_markdown_media=(int(chat_id) > 0),
+                            )
                             cancel_cb_data = (
                                 f"tc:{turn_entry['token']}" if turn_entry is not None else None
                             )
@@ -4177,6 +4860,15 @@ class Gateway:
                                 cancel_callback_data=cancel_cb_data,
                                 cloud_media_handler=lambda att, _rt=rt, _cid=chat_id, _tid=thread_id, _rto=reply_to: (
                                     self._deliver_cloud_media(_rt, _cid, _tid, _rto, att)
+                                ),
+                                cloud_media_batch_handler=(
+                                    lambda batch, *, on_delivered, is_cancelled=None, _rt=rt, _cid=chat_id, _tid=thread_id, _rto=reply_to: (
+                                        self._deliver_cloud_media_batch(
+                                            _rt, _cid, _tid, _rto, batch,
+                                            on_delivered=on_delivered,
+                                            is_cancelled=is_cancelled,
+                                        )
+                                    )
                                 ),
                             )
                             driver = TurnDriver(
@@ -4269,13 +4961,9 @@ class Gateway:
                              len(reply_text), view.task_result or "")
 
                     if self.cfg.on_record_script and reply_text.strip():
-                        asyncio.create_task(
-                            self._fire_on_record_hook(rt, chat_id, thread_id, msg_id, "user", cleaned_text)
-                        )
-                        asyncio.create_task(
-                            self._fire_on_record_hook(
-                                rt, chat_id, thread_id, msg_id, "assistant", reply_text
-                            )
+                        self._schedule_on_record(
+                            rt, chat_id, thread_id, msg_id,
+                            (("user", cleaned_text), ("assistant", reply_text)),
                         )
             except StaleCallbackClaim:
                 return  # another worker has already recovered this lease
@@ -4867,6 +5555,12 @@ class Gateway:
                     if rt.awake or await rt.is_service_active():
                         await rt.sleep_now(reason=f"idle {int(effective_idle)}s")
 
+    def _may_replay(self, rt, chat_id) -> bool:
+        # The restart snapshot lacks a trustworthy sender for group messages.
+        users, chats = self._effective_acl(rt.cfg)
+        target = self._parse_int_id(chat_id)
+        return bool(target and (target in chats or (target > 0 and target in users)))
+
     async def _resume_open_turns(self) -> None:
         """Reattach to turns that were still running when the gateway stopped.
 
@@ -4882,6 +5576,9 @@ class Gateway:
         live = []
         for row in self.store.open_turns(channel="telegram"):
             if row["account"] not in by_name:
+                continue
+            if not self._may_replay(by_name[row["account"]], row["chat_id"]):
+                self.store.recover_turn_status(row, "failed")
                 continue
             outcome = submit_outcome(row["submit_state"], row["status"])
             if outcome == "acked":
@@ -4906,7 +5603,11 @@ class Gateway:
                 status_msg_id = meta.get("status_msg_id")
             except Exception:
                 pass
-            view = TurnView(row.get("session_id"), channel="telegram")
+            view = TurnView(
+                row.get("session_id"),
+                channel="telegram",
+                allow_inline_markdown_media=(chat_id is not None and int(chat_id) > 0),
+            )
             resumed_entry = (
                 self._register_active_turn(
                     rt, int(chat_id), thread_id, row.get("session_id"), submitted=True
@@ -4926,6 +5627,15 @@ class Gateway:
                 ),
                 cloud_media_handler=lambda att, _rt=rt, _cid=chat_id, _tid=thread_id: (
                     self._deliver_cloud_media(_rt, _cid, _tid, None, att)
+                ),
+                cloud_media_batch_handler=(
+                    lambda batch, *, on_delivered, is_cancelled=None, _rt=rt, _cid=chat_id, _tid=thread_id: (
+                        self._deliver_cloud_media_batch(
+                            _rt, _cid, _tid, None, batch,
+                            on_delivered=on_delivered,
+                            is_cancelled=is_cancelled,
+                        )
+                    )
                 ),
             )
             driver = TurnDriver(
@@ -5008,6 +5718,15 @@ class Gateway:
             rt = by_name.get(row.get("account"))
             if rt is None:
                 continue
+            if not self._may_replay(rt, row.get("chat_id")):
+                self.store.note_delivered(row["account"], row["muse_msg_id"], row["turn_id"])
+                self.store.event(row["turn_id"], "redelivery_withheld_acl", {"id": row["muse_msg_id"]})
+                log.warning(
+                    "[%s] withholding undelivered reply %s after ACL change",
+                    rt.cfg.name,
+                    row["muse_msg_id"],
+                )
+                continue
             full = row.get("text") or ""
             prefix = row.get("sent_prefix") or ""
             if prefix and not full.startswith(prefix):
@@ -5052,6 +5771,15 @@ class Gateway:
                 continue
             rt = by_name.get(row.get("account"))
             if rt is None:
+                continue
+            if not self._may_replay(rt, row.get("chat_id")):
+                self.store.note_delivered(row["account"], f"turn:{row['turn_id']}", row["turn_id"])
+                self.store.event(row["turn_id"], "redelivery_withheld_acl", {})
+                log.warning(
+                    "[%s] withholding legacy turn %s after ACL change",
+                    rt.cfg.name,
+                    row["turn_id"][:8],
+                )
                 continue
             text = (row.get("reply_text") or "").strip()
             if not text:
@@ -5136,6 +5864,10 @@ class Gateway:
             row = self.store.advance_callback(account, cq)
             if row is None:
                 continue
+            if not self._is_authorized_user(self._parse_int_id(row["actor"]), rt):
+                self.store.quarantine_callback(account, cq, row["claim"])
+                log.warning("[%s] withheld stale approval after ACL change", account)
+                continue
             synthetic: dict[str, Any] = {
                 "message_id": row["msg_id"] or 0,
                 "chat": {"id": row["chat_id"]},
@@ -5164,192 +5896,6 @@ class Gateway:
                 await self._notify_callback(by_name[pending["account"]], pending["callback_query_id"])
         notices = self.store.pending_callback_notices(accounts=by_name)
         await asyncio.gather(*(notify(row) for row in notices))
-
-    @staticmethod
-    def _clean_approval_card_body(summary: str, *, header: str, footer: str) -> str:
-        """Rewrite a stored read-only approval summary into an interactive or closed card body."""
-        lines: list[str] = []
-        for idx, raw_line in enumerate(str(summary or "").strip().splitlines()):
-            line = raw_line.strip()
-            if not line:
-                continue
-            if idx == 0 and ("正在等待原生审批" in line or "原生审批请求" in line):
-                continue
-            if "网关当前为只读提醒" in line:
-                continue
-            lines.append(line)
-        out = [header, *lines]
-        if footer:
-            out.append(footer)
-        return "\n".join(out)
-
-    async def _dispatch_cross_channel_native_approvals(self) -> int:
-        """Auto-push interactive Telegram approval cards for approvals originated on WeChat."""
-        dispatched = 0
-        for rt in self.runtimes:
-            if not self._native_approvals_enabled(rt):
-                continue
-            admins = sorted(rt.cfg.allowed_users or self.cfg.allowed_user_ids)
-            if not admins:
-                continue
-            admin_chat_id = int(admins[0])
-            rows = self.store.list_undispatched_native_approvals(
-                rt.cfg.name, exclude_channel="telegram"
-            )
-            for row in rows:
-                aid = str(row.get("native_approval_id") or "").strip()
-                rhash = str(row.get("request_hash") or "").strip()
-                if not aid or not rhash:
-                    continue
-                refreshed, created, raw_token = self.store.upsert_native_approval(
-                    account=rt.cfg.name,
-                    native_approval_id=aid,
-                    request_hash=rhash,
-                    sanitized_summary=str(row.get("sanitized_summary") or ""),
-                    channel=str(row.get("channel") or "wechat"),
-                    turn_id=row.get("turn_id"),
-                    session_id=row.get("session_id"),
-                    expires_at=row.get("expires_at"),
-                    is_sensitive_payment=bool(row.get("is_sensitive_payment")),
-                    rotate_token=True,
-                )
-                if not created or not raw_token:
-                    continue
-                sensitive = bool(row.get("is_sensitive_payment"))
-                src_channel = str(row.get("channel") or "other")
-                if src_channel == "wechat":
-                    src_label = "微信（跨通道联动审批卡）"
-                elif src_channel == "muse_snapshot":
-                    src_label = "Muse 实时审批同步"
-                else:
-                    src_label = f"{src_channel}（跨通道联动审批卡）"
-                summary = str(row.get("sanitized_summary") or "").strip()
-                if sensitive:
-                    footer = (
-                        "出于安全策略，支付类审批不在 Telegram 提供一键允许，请在 Muse App/Web 核对后处理，或点击下方拒绝。\n"
-                        f"来源渠道：{src_label}"
-                    )
-                    buttons = [[{"text": "❌ 拒绝", "callback_data": f"ma:{raw_token}:d"}]]
-                else:
-                    footer = (
-                        "请选择处理方式（单次消费，仅对本次请求有效）：\n"
-                        f"来源渠道：{src_label}"
-                    )
-                    buttons = [
-                        [
-                            {"text": "✅ 仅此次允许", "callback_data": f"ma:{raw_token}:a"},
-                            {"text": "❌ 拒绝", "callback_data": f"ma:{raw_token}:d"},
-                        ]
-                    ]
-                card_text = self._clean_approval_card_body(
-                    summary,
-                    header=f"🔐 Muse「{rt.cfg.name}」原生审批请求",
-                    footer=footer,
-                )
-                try:
-                    sent = await rt.tg.send_message(
-                        admin_chat_id,
-                        card_text,
-                        reply_markup={"inline_keyboard": buttons},
-                    )
-                except Exception as exc:
-                    self.store.record_native_approval_card_failure(
-                        rt.cfg.name, aid, f"{type(exc).__name__}: {exc}"
-                    )
-                    log.warning("[%s] cross-channel approval card send failed for %s: %s", rt.cfg.name, aid[:16], exc)
-                    continue
-                msg_id = sent.get("message_id") if isinstance(sent, dict) else None
-                if isinstance(msg_id, int):
-                    bound = self.store.bind_native_approval_card(
-                        rt.cfg.name,
-                        aid,
-                        chat_id=admin_chat_id,
-                        thread_id=None,
-                        message_id=msg_id,
-                        expected_callback_token_hash=str(refreshed["callback_token_hash"]),
-                    )
-                    if bound:
-                        dispatched += 1
-                    else:
-                        log.warning(
-                            "[%s] cross-channel approval card bind rejected for %s; clearing orphaned keyboard",
-                            rt.cfg.name,
-                            aid[:16],
-                        )
-                        try:
-                            await rt.tg.clear_inline_keyboard(admin_chat_id, msg_id)
-                        except Exception:
-                            pass
-        return dispatched
-
-    async def _sync_resolved_native_approval_cards(self) -> int:
-        """Update Telegram approval cards in-place once resolved via WeChat, Telegram, or Muse App/Web."""
-        synced = 0
-        for rt in self.runtimes:
-            if not self._native_approvals_enabled(rt):
-                continue
-            rows = self.store.list_stale_native_approval_cards(rt.cfg.name)
-            for row in rows:
-                aid = str(row.get("native_approval_id") or "").strip()
-                raw_chat = row.get("card_chat_id")
-                msg_id = row.get("card_message_id")
-                if not aid or raw_chat is None or not isinstance(msg_id, int):
-                    continue
-                try:
-                    chat_id = int(str(raw_chat))
-                except (TypeError, ValueError):
-                    self.store.mark_native_approval_card_closed(rt.cfg.name, aid)
-                    continue
-                state = str(row.get("state") or "")
-                decided_by = str(row.get("decided_by") or "").strip()
-                if decided_by.startswith("wechat:"):
-                    actor_src = "微信"
-                elif decided_by:
-                    actor_src = "Telegram"
-                else:
-                    actor_src = "Muse 官方端"
-                if state == STATE_APPROVAL_CONFIRMED:
-                    status_line = f"✅ 状态：已允许（处理渠道：{actor_src}）"
-                elif state == STATE_APPROVAL_DENIED:
-                    status_line = f"❌ 状态：已拒绝（处理渠道：{actor_src}）"
-                else:
-                    status_line = "⌛ 状态：已在其他端处理或过期"
-                updated_text = self._clean_approval_card_body(
-                    str(row.get("sanitized_summary") or ""),
-                    header=f"🔐 Muse「{rt.cfg.name}」原生审批（已结束）",
-                    footer=status_line,
-                )
-                edited = await rt.tg.edit_message(
-                    chat_id,
-                    msg_id,
-                    updated_text,
-                    reply_markup={"inline_keyboard": []},
-                )
-                if not edited:
-                    log.warning(
-                        "[%s] failed to edit resolved approval card %s (msg=%s); will retry",
-                        rt.cfg.name,
-                        aid[:16],
-                        msg_id,
-                    )
-                    continue
-                self.store.mark_native_approval_card_closed(rt.cfg.name, aid)
-                synced += 1
-        return synced
-
-    async def _native_approval_card_loop(self) -> None:
-        """Poll shared SQLite ledger for cross-channel native approvals and keep TG cards synced."""
-        while not self.stop_event.is_set():
-            try:
-                await asyncio.wait_for(self.stop_event.wait(), timeout=5.0)
-                break
-            except asyncio.TimeoutError:
-                pass
-            try:
-                await self._dispatch_cross_channel_native_approvals()
-                await self._sync_resolved_native_approval_cards()
-            except Exception:
-                log.exception("Cross-channel native approval card sync failed")
 
     async def _callback_claim_renewal_loop(self) -> None:
         """Renew live callback leases even while redelivery blocks for minutes."""
@@ -5472,7 +6018,13 @@ class Gateway:
                 if rt.awake and self._native_approvals_enabled(rt):
                     rt.hub.get(None)
             for rt in self.runtimes:
-                if rt.keep_awake:
+                if rt.keep_awake_mode == KEEP_AWAKE_DAEMON:
+                    log.info("[%s] keep_awake=daemon enabled: keeping %s running passively (no Web Wake)", rt.cfg.name, rt.cfg.systemd_unit)
+                    try:
+                        await self._maintain_keep_awake(rt)
+                    except Exception:
+                        log.warning("[%s] keep_awake=daemon startup check failed", rt.cfg.name, exc_info=True)
+                elif rt.keep_awake:
                     log.info("[%s] keep_awake enabled: prewarming Muse connection on startup", rt.cfg.name)
                     try:
                         await self._maintain_keep_awake(rt)
@@ -5551,11 +6103,26 @@ class Gateway:
                 t.cancel()
             if handlers:
                 await asyncio.gather(*handlers, return_exceptions=True)
+            # Give background hooks a bounded chance to finish (each hook is
+            # already capped at 20s), then cancel; cancellation kills the child.
+            background = list(self._background_tasks)
+            if background:
+                _done, pending = await asyncio.wait(background, timeout=ON_RECORD_DRAIN_SEC)
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
             for rt in self.runtimes:
                 await self._release_keep_awake(rt)
             for rt in self.runtimes:
                 if rt.hub is not None:
                     await rt.hub.shutdown()
+            for rt in self.runtimes:
+                if rt.tg is not None and hasattr(rt.tg, "close"):
+                    try:
+                        rt.tg.close()
+                    except Exception:
+                        pass
             self.store.close()
             self.lease_store.close()
             if self.alert_store is not None and hasattr(self.alert_store, "close"):

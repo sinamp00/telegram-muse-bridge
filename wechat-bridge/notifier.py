@@ -58,6 +58,7 @@ class OutboundDeliveryManager:
         context_accounts: Mapping[str, str],
         media_managers: Mapping[str, WeChatMediaManager] | None = None,
         allowed_upload_roots: Mapping[str, Iterable[str | os.PathLike[str]]] | None = None,
+        can_deliver: Callable[[str, str], bool] | None = None,
         on_delivered: Callable[[str, str, str, str, str], None] | None = None,
     ) -> None:
         self.store = store
@@ -69,6 +70,7 @@ class OutboundDeliveryManager:
             key: tuple(roots) for key, roots in (allowed_upload_roots or {}).items()
         }
         self.on_delivered = on_delivered
+        self.can_deliver = can_deliver
         self._locks = tuple(asyncio.Lock() for _ in range(64))
         self._closed = asyncio.Event()
         self._session_backoff_until: dict[str, float] = {}
@@ -267,6 +269,13 @@ class OutboundDeliveryManager:
             client = self.clients.get(account)
             context_account = self.context_accounts.get(account)
             if client is None or context_account is None:
+                return False
+            if self.can_deliver is not None and not self.can_deliver(account, destination):
+                self.store.update_outbound_delivery(
+                    "wechat", account, destination, str(current["idempotency_key"]),
+                    int(current["chunk_index"]), status=DeliveryStatus.REJECTED,
+                    last_error="recipient no longer authorized",
+                )
                 return False
             record = self.context_tokens.get(context_account, destination)
             if record is None or record.invalid:
@@ -474,6 +483,7 @@ class WeChatNotifier:
         turn_id: str,
         emit_status_messages: bool = False,
         cloud_media_handler: Callable[[MediaAttachment], Awaitable[bool]] | None = None,
+        cloud_media_batch_handler: Callable[..., Awaitable[None]] | None = None,
     ) -> None:
         self.manager = manager
         self.account = account
@@ -481,6 +491,7 @@ class WeChatNotifier:
         self.turn_id = turn_id
         self.emit_status_messages = emit_status_messages
         self.cloud_media_handler = cloud_media_handler
+        self.cloud_media_batch_handler = cloud_media_batch_handler
         self._status_visible = False
 
     @property
@@ -567,6 +578,27 @@ class WeChatNotifier:
             first=False,
             message_id=f"media-fallback:{attachment.media_id}",
         )
+
+    async def publish_cloud_media_batch(
+        self,
+        items: list[tuple[str, MediaAttachment]],
+        *,
+        on_delivered: Callable[[str, MediaAttachment], None],
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> None:
+        if self.cloud_media_batch_handler is not None:
+            await self.cloud_media_batch_handler(
+                items,
+                on_delivered=on_delivered,
+                is_cancelled=is_cancelled,
+            )
+            return
+        for media_id, att in items:
+            if callable(is_cancelled) and is_cancelled():
+                return
+            ok = await self.publish_cloud_media(att)
+            if ok is not False:
+                on_delivered(media_id, att)
 
     async def publish(
         self, text: str, *, first: bool, message_id: str | None = None
