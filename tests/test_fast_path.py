@@ -20,14 +20,33 @@ import queue_store  # noqa: E402
 
 FAKE_HELPER = '''
 import json, os
+def _ledger_lookup(chat_id, key):
+    try:
+        with open(os.environ["SENT_LOG"] + ".ledger", encoding="utf-8") as f:
+            return json.load(f).get(key)
+    except FileNotFoundError:
+        return None
+
 def send_text(chat_id, text, **kw):
     with open(os.environ["SENT_LOG"], "a", encoding="utf-8") as fh:
         fh.write(json.dumps({"chat_id": chat_id, "text": text, **kw}) + "\\n")
     mode = os.environ.get("SEND_MODE", "ok")
+    if mode == "failed":
+        return {"ok": False, "error_code": 429, "description": "rate limited", "parameters": {"retry_after": 45}}
+    if mode == "permanent":
+        return {"ok": False, "error_code": 403, "description": "bot blocked"}
+    if mode == "unknown_with_code":
+        return {"ok": False, "status": "UNKNOWN", "error_code": 400, "description": "uncertain"}
     if mode == "unknown":
         return {"ok": False, "ambiguous": True, "status": "UNKNOWN", "error": "timed out"}
     if mode == "raise":
         raise RuntimeError("chunk failed")
+    if mode == "crash":
+        with open(os.environ["SENT_LOG"] + ".ledger", "w", encoding="utf-8") as f:
+            json.dump({kw["idempotency_key"]: {"status": "SENT", "message_ids": [900]}}, f)
+        os._exit(42)
+    if mode == "crash_unknown":
+        os._exit(42)
     return {"ok": True, "result": {"message_id": 900}}
 '''
 
@@ -72,6 +91,9 @@ class ReplyTests(Base):
         p = subprocess.run(
             [sys.executable, str(BIN / "reply.py"), "--base-dir", str(self.base), "--helper", str(self.helper), *args],
             input=text.encode("utf-8"), capture_output=True, env=env, timeout=60)
+        if mode.startswith("crash"):
+            self.assertEqual(p.returncode, 42)
+            return p.returncode, None
         self.assertTrue(p.stdout, p.stderr.decode("utf-8", "replace"))
         return p.returncode, json.loads(p.stdout.decode("utf-8"))
 
@@ -104,6 +126,115 @@ class ReplyTests(Base):
         self.assertTrue(out["already_handled"])
         self.assertEqual(len(self.sent()), 1)
         _, out = self.reply("--batch-id", "b1", "--message-id", "2", "--skip", "3")
+        self.assertTrue(out["acked"])
+
+    def test_large_batch_acks_despite_bounded_chat_history(self):
+        self.seed(batch("big", *(message(i) for i in range(1, 52))))
+        args = [arg for i in range(1, 52) for arg in ("--message-id", str(i))]
+        code, out = self.reply("--batch-id", "big", *args)
+        self.assertEqual((code, out["acked"], out["remaining_message_ids"]), (0, True, []))
+        self.assertEqual(len(self.state()["handled_message_ids"]), 50)
+        self.assertEqual(self.items(), [])
+
+    def test_skips_survive_partial_replies(self):
+        self.seed(batch("b", message(1), message(2), message(3)))
+        _, out = self.reply("--batch-id", "b", "--message-id", "1", "--skip", "2")
+        self.assertEqual(out["remaining_message_ids"], [3])
+        _, out = self.reply("--batch-id", "b", "--message-id", "3")
+        self.assertTrue(out["acked"])
+        self.assertEqual(self.items(), [])
+
+    def test_confirmed_rejection_retries_original_operation(self):
+        self.seed(batch("b", message(1), message(2)))
+        code, out = self.reply("--batch-id", "b", "--message-id", "1", "--message-id", "2",
+                               text="original", mode="failed")
+        self.assertEqual((code, out["status"]), (1, "FAILED"))
+        _, out = self.reply("--batch-id", "b", "--message-id", "1", text="changed")
+        self.assertTrue(out["acked"])
+        self.assertEqual([e["text"] for e in self.sent()], ["original", "original"])
+        self.assertEqual(len({e["idempotency_key"] for e in self.sent()}), 1)
+
+    def test_new_operation_rejects_empty_stdin_without_mutation(self):
+        self.seed(batch("b", message(1), message(2)))
+        before = self.items()
+        code, out = self.reply("--batch-id", "b", "--message-id", "1", "--skip", "2", text="")
+        self.assertEqual(code, 2)
+        self.assertEqual(self.items(), before)
+        self.assertEqual(self.sent(), [])
+
+    def test_permanent_rejection_dead_letters_even_with_immediate_release(self):
+        self.seed(batch("b", message(1), worker_id="w", max_retries=2))
+        code, out = self.reply("--batch-id", "b", "--worker-id", "w", "--message-id", "1", mode="permanent")
+        self.assertEqual((code, out["status"], out["permanent"]), (1, "FAILED", True))
+        # No second send on reentry before release either.
+        code, out = self.reply("--batch-id", "b", "--worker-id", "w", "--message-id", "1", text="")
+        self.assertEqual((code, out["permanent"], len(self.sent())), (1, True, 1))
+        env = dict(os.environ, TELEGRAM_BRIDGE_QUEUE_DIR=str(self.queue))
+        subprocess.run([BASH, str(BIN / "release-batch.sh"), "--worker-id", "w", "b"], env=env, check=True)
+        self.assertEqual(self.items(), [])
+        dead = json.loads((self.queue / "dead_letter.jsonl").read_text())
+        self.assertEqual((dead["status"], dead["reply_operations"][0]["error_code"]), ("DEAD_LETTER", 403))
+        self.assertEqual(queue_store.poller_claim(str(self.queue), int(time.time())+1000, 600)["status"], "empty")
+
+    def test_transient_failure_cannot_bypass_budget_and_honors_retry_after(self):
+        self.seed(batch("b", message(1, media_kind="text"), worker_id="w", max_retries=2))
+        owner = "w"
+        now = int(time.time())
+        for attempt in range(1, 4):
+            code, out = self.reply("--batch-id", "b", "--worker-id", owner,
+                                   "--message-id", "1", text="original" if attempt == 1 else "", mode="failed")
+            self.assertEqual((code, out["status"], out["permanent"]), (1, "FAILED", False))
+            self.assertEqual(queue_store.cmd_mark_retry(str(self.queue), ["b"], now, "", True, owner), 0)
+            if attempt < 3:
+                [pending] = self.items()
+                self.assertEqual((pending["status"], pending["retry_count"]), ("RETRY", attempt))
+                self.assertGreaterEqual(pending["next_retry_at"] - now, 45)
+                self.assertEqual(queue_store.poller_claim(str(self.queue), now, 600)["status"], "empty")
+                now = pending["next_retry_at"]
+                claimed = queue_store.poller_claim(str(self.queue), now, 600)
+                owner = claimed["worker_id"]
+        self.assertEqual(self.items(), [])
+        dead = json.loads((self.queue / "dead_letter.jsonl").read_text())
+        self.assertEqual((dead["status"], dead["retry_count"]), ("DEAD_LETTER", 3))
+        self.assertEqual(len(self.sent()), 3)
+
+    def test_unknown_status_overrides_a_nominal_4xx(self):
+        self.seed(batch("b", message(1)))
+        code, out = self.reply("--batch-id", "b", "--message-id", "1", mode="unknown_with_code")
+        self.assertEqual((code, out["status"]), (1, "UNKNOWN"))
+        self.assertEqual(self.items()[0]["reply_operations"][0]["status"], "unknown")
+        code, out = self.reply("--batch-id", "b", "--message-id", "1", text="")
+        self.assertEqual((code, out["status"], len(self.sent())), (1, "UNKNOWN", 1))
+
+    def test_group_recovery_after_send_and_before_record(self):
+        self.seed(batch("b", message(1), message(2), message(3)))
+        self.reply("--batch-id", "b", "--message-id", "1", "--message-id", "2", text="original", mode="crash")
+        _, out = self.reply("--batch-id", "b", "--message-id", "1", text="")
+        self.assertEqual(out["remaining_message_ids"], [3])
+        self.assertEqual(len(self.sent()), 1)
+        self.assertEqual(self.state()["recent_turns"][-1]["text"], "original")
+        _, out = self.reply("--batch-id", "b", "--message-id", "3")
+        self.assertTrue(out["acked"])
+
+    def test_ambiguous_group_send_is_not_resent_under_new_key(self):
+        self.seed(batch("b", message(1), message(2)))
+        self.reply("--batch-id", "b", "--message-id", "1", "--message-id", "2", mode="crash_unknown")
+        code, out = self.reply("--batch-id", "b", "--message-id", "1")
+        self.assertEqual((code, out["status"]), (1, "UNKNOWN"))
+        self.assertEqual(len(self.sent()), 1)
+        self.assertEqual(queue_store.cmd_mark_done(str(self.queue), ["b"], int(time.time())), 1)
+        self.assertEqual(len(self.items()), 1)
+
+    def test_old_worker_cannot_send_ack_or_release_reassigned_batch(self):
+        self.seed(batch("b", message(1), worker_id="new"))
+        now = int(time.time())
+        queue_store._write_marker(str(self.queue / "warm.json"), "new", now, now)
+        code, out = self.reply("--batch-id", "b", "--worker-id", "old", "--message-id", "1")
+        self.assertEqual((code, self.sent()), (2, []))
+        self.assertEqual(queue_store.cmd_mark_done(str(self.queue), ["b"], now, "old"), 1)
+        self.assertEqual(queue_store.cmd_mark_retry(str(self.queue), ["b"], now, "old", True, "old"), 1)
+        self.assertEqual(self.items()[0]["worker_id"], "new")
+        _, out = self.reply("--batch-id", "b", "--worker-id", "new", "--message-id", "1")
         self.assertTrue(out["acked"])
 
     def test_final_reply_clears_the_marker(self):
@@ -181,21 +312,65 @@ class WarmWaitTests(Base):
         self.assertLess(picked - landed[0], 0.9)
 
     def test_batch_landing_at_the_timeout_edge_is_claimed(self):
-        self.seed()
-        real, calls = queue_store.claim_pending, []
-
-        def racing(*a, **kw):
-            calls.append(1)
-            got = real(*a, **kw)
-            if len(calls) == 1:  # lands right after the last regular look
-                self.seed(batch("edge", message(1), status="PENDING"))
-            return got
-
-        queue_store.claim_pending = racing
-        self.addCleanup(setattr, queue_store, "claim_pending", real)
+        self.seed(batch("edge", message(1), status="PENDING"))
         claimed, reason = queue_store.wait_pending(str(self.queue), "w", 0, 10)
         self.assertEqual((claimed[0]["batch_id"], reason), ("edge", "claimed"))
 
+    def test_timeout_release_and_poller_claim_never_double_claim(self):
+        for _ in range(15):
+            self.seed(batch("edge", message(1, media_kind="text"), status="PENDING"))
+            now = int(time.time())
+            queue_store._write_marker(str(self.queue / "warm.json"), "w", now, now)
+            barrier = threading.Barrier(2)
+            outputs = {}
+            def warm():
+                barrier.wait()
+                outputs["warm"] = queue_store.wait_pending(str(self.queue), "w", 0, 10)
+            def poller():
+                barrier.wait()
+                outputs["poll"] = queue_store.poller_claim(str(self.queue), now, 600)
+            t1, t2 = threading.Thread(target=warm), threading.Thread(target=poller)
+            t1.start(); t2.start(); t1.join(); t2.join()
+            count = len(outputs["warm"][0]) + len(outputs["poll"]["batches"])
+            self.assertEqual(count, 1)
+            self.assertEqual(self.items()[0]["status"], "PROCESSING")
+
+    def test_claim_preserves_start_and_enforces_total_limit(self):
+        now = int(time.time())
+        queue_store._write_marker(str(self.queue / "warm.json"), "w", now - 10, now)
+        self.seed(batch("next", message(1), status="PENDING"))
+        claimed, reason = queue_store.wait_pending(str(self.queue), "w", 5, 30)
+        self.assertEqual(reason, "claimed")
+        self.assertEqual(json.loads((self.queue / "warm.json").read_text())["started_at"], now - 10)
+        self.seed(batch("later", message(2), status="PENDING"))
+        claimed, reason = queue_store.wait_pending(str(self.queue), "w", 5, 5)
+        self.assertEqual((claimed, reason), ([], "total"))
+        self.assertEqual(self.items()[0]["status"], "PENDING")
+
+    def test_stale_worker_cannot_erase_new_lease(self):
+        now = int(time.time())
+        queue_store._write_marker(str(self.queue / "warm.json"), "new", now, now)
+        queue_store.release_worker(str(self.queue), "old")
+        self.assertEqual(queue_store.wait_pending(str(self.queue), "old", 0, 10), ([], "ownership_lost"))
+        self.assertEqual(queue_store.cmd_wait_pending(str(self.queue), "old", 0, 10, 600), 4)
+        self.assertEqual(json.loads((self.queue / "warm.json").read_text())["worker_id"], "new")
+
+    def test_resolve_reply_sent_and_not_sent(self):
+        now = int(time.time())
+        self.seed(batch("b_sent", message(1), message(2), worker_id="w1", reply_operations=[
+            {"key": "reply:42:1", "message_ids": [1], "status": "unknown"}]))
+        self.assertEqual(queue_store.cmd_mark_done(str(self.queue), ["b_sent"], now, "w1"), 1)
+        self.assertEqual(queue_store.cmd_resolve_reply(str(self.queue), "b_sent", "reply:42:1", "sent", now), 0)
+        [b] = self.items()
+        self.assertEqual((b["reply_operations"], b["reply_done_ids"]), ([], [1]))
+
+        self.seed(batch("b_retry", message(3), worker_id="w2", reply_operations=[
+            {"key": "reply:42:3", "message_ids": [3], "status": "unknown"}]))
+        queue_store._write_marker(str(self.queue / "warm.json"), "w2", now, now)
+        self.assertEqual(queue_store.cmd_resolve_reply(str(self.queue), "b_retry", "reply:42:3", "not-sent", now), 0)
+        [b] = self.items()
+        self.assertEqual((b["status"], b["reply_operations"], b.get("worker_id")), ("PENDING", [], None))
+        self.assertFalse((self.queue / "warm.json").exists())
 
     def test_marker_stays_while_the_worker_answers(self):
         self.seed(batch("n", message(1), status="PENDING"))
@@ -218,6 +393,14 @@ class ContextTests(Base):
         self.assertEqual(ctx["already_handled_message_ids"], [1])
         self.assertEqual(ctx["group_policy"], {"require_mention": False})
         self.assertLess(len(json.dumps(ctx, ensure_ascii=False)), 12000)
+
+    def test_pending_reply_journal_is_not_exposed_but_ids_are(self):
+        b = batch("b", message(1), message(2), reply_operations=[
+            {"message_ids": [1, 2], "key": "private-key", "text": "frozen body"}])
+        [public] = batch_context.attach([b], str(self.base))
+        self.assertNotIn("reply_operations", public)
+        self.assertNotIn("frozen body", json.dumps(public))
+        self.assertEqual(public["context"]["pending_reply_message_ids"], [1, 2])
 
     def test_damaged_state_is_ignored(self):
         (self.base / "state").mkdir()
@@ -311,7 +494,8 @@ class PollerTests(unittest.TestCase):
         self.run_poller()
         self.assertEqual(self.payload_ids(), first, "no second worker")
         self.assertEqual((self.dir / "silent.txt").read_text(), "warm worker active")
-        claimed, _ = queue_store.wait_pending(str(self.bridge / "queue"), "w", 5, 10)
+        worker_id = json.loads((self.dir / "wake.json").read_text())["worker_id"]
+        claimed, _ = queue_store.wait_pending(str(self.bridge / "queue"), worker_id, 5, 10)
         self.assertEqual([b["messages"][0]["message_id"] for b in claimed], [101])
 
     def test_expired_marker_wakes_a_new_worker(self):

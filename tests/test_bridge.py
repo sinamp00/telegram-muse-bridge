@@ -85,7 +85,7 @@ class TestTelegramBotHelper(unittest.TestCase):
                     return {"ok": False, "error_code": 400, "description": "Bad Request: can't parse entities"}
                 if len(calls) == 2 and fail_once["flag"]:
                     fail_once["flag"] = False
-                    return {"ok": False, "error_code": 500, "description": "boom"}
+                    return {"ok": False, "error_code": 429, "description": "rate limited"}
                 return {"ok": True, "result": {"message_id": 100 + len(calls)}}
 
             self.tb.call = fake_call

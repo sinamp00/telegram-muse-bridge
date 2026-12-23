@@ -24,6 +24,6 @@ done
 mkdir -p "$QUEUE_DIR"
 chmod 700 "$QUEUE_DIR" 2>/dev/null || true
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# Exit codes: 0 = batches printed, 2 = idle timeout, 3 = total budget spent.
+# Exit codes: 0 = batches printed, 2 = idle timeout, 3 = total budget spent, 4 = ownership lost.
 exec python3 "$SCRIPT_DIR/queue_store.py" --queue-dir "$QUEUE_DIR" wait-pending \
   --worker-id "$WORKER_ID" --idle-secs "$IDLE_SECS" --total-secs "$TOTAL_SECS"

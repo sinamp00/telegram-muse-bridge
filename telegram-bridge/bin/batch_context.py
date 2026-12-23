@@ -39,6 +39,8 @@ def build(batch, base_dir, config):
     name = f"{chat_id}.json" if thread_id is None else f"{chat_id}-t{thread_id}.json"
     state = _load(os.path.join(base_dir, "state", name))
     handled = set(state.get("handled_message_ids") or [])
+    completed = set(batch.get("reply_done_ids") or []) | set(batch.get("reply_skipped_ids") or [])
+    reserved = {i for op in batch.get("reply_operations") or [] for i in op.get("message_ids", [])}
     context = {
         "summary": _clip(state.get("summary"), MAX_SUMMARY_CHARS),
         "carryover_summary": _clip(state.get("carryover_summary"), MAX_SUMMARY_CHARS),
@@ -48,9 +50,10 @@ def build(batch, base_dir, config):
             {"role": t.get("role"), "from": t.get("from_first_name", ""), "text": _clip(t.get("text"), MAX_TURN_CHARS)}
             for t in (state.get("recent_turns") or [])[-MAX_TURNS:] if isinstance(t, dict)
         ],
+        "pending_reply_message_ids": sorted(reserved),
         "already_handled_message_ids": [
             m.get("message_id") for m in batch.get("messages") or []
-            if f"m:{chat_id}:{m.get('message_id')}" in handled
+            if m.get("message_id") in completed or (m.get("message_id") not in reserved and f"m:{chat_id}:{m.get('message_id')}" in handled)
         ],
     }
     if chat_id.startswith("-"):
@@ -61,7 +64,10 @@ def build(batch, base_dir, config):
 
 def attach(batches, base_dir):
     config = _load(os.path.join(base_dir, "config.json"))
-    return [dict(b, context=build(b, base_dir, config)) for b in batches]
+    # Keep internal send-journal data (including the frozen reply body) out
+    # of the model's wake payload.
+    return [dict({k: v for k, v in b.items() if k != "reply_operations"},
+                 context=build(b, base_dir, config)) for b in batches]
 
 
 def main():

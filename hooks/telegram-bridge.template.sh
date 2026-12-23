@@ -27,7 +27,6 @@ if [[ ! -f "$ROUTER_BIN" ]]; then
   _SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   [[ -f "$_SELF_DIR/../telegram-bridge/bin/router.py" ]] && ROUTER_BIN="$_SELF_DIR/../telegram-bridge/bin/router.py"
 fi
-CONTEXT_BIN="${TELEGRAM_BRIDGE_CONTEXT:-$HOME/workspace/telegram-bridge/bin/batch_context.py}"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"
 CONFIG_FILE="$HOME/workspace/telegram-bridge/config.json"
 # 模板说明：把 YOUR_BOT_USERNAME 换成你自己 Bot 的用户名（不带 @），或在 config.json 中设置 bot_username。
@@ -460,48 +459,34 @@ fi
 if [[ "$DRY" == "1" ]]; then
   silent "dry run: poll finished cleanly"
 fi
-to_wake="$(python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" reclaim-and-list --now "$now_s" --reclaim-secs "$RECLAIM_SECS")"
-
-if [[ "$(printf '%s' "$to_wake" | jq -r 'length')" == "0" ]]; then
+claim="$(python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" poller-claim --now "$(date +%s)" --reclaim-secs "$RECLAIM_SECS")"
+claim_status="$(printf '%s' "$claim" | jq -r '.status')"
+if [[ "$claim_status" == "warm" ]]; then
+  log "warm_worker_active" '{}'
+  silent "warm worker active"
+elif [[ "$claim_status" != "claimed" ]]; then
   silent "no new telegram messages"
 fi
+worker_id="$(printf '%s' "$claim" | jq -r '.worker_id')"
+to_wake="$(printf '%s' "$claim" | jq -c '.batches')"
 
-# --- the active worker owns queued batches while its marker is fresh ---
-if warm_worker_active "$now_s"; then
-  log "warm_worker_active" "$(jq -cn --argjson n "$(printf '%s' "$to_wake" | jq -r 'length')" '{queued_batches: $n}')"
-  silent "warm worker active"
-fi
-
-# Hand the worker its chat context up front, so it needs no file reads first.
-if [[ -f "$CONTEXT_BIN" ]] && with_ctx="$(printf '%s' "$to_wake" | python3 "$CONTEXT_BIN" --base-dir "$HOME/workspace/telegram-bridge" 2>/dev/null)" && [[ -n "$with_ctx" ]]; then
-  to_wake="$with_ctx"
-fi
-
+# poller-claim already attached public chat context without internal reply journals.
 wake_messages="$(printf '%s' "$to_wake" | jq -c '[.[].messages[]]')"
 wake_callbacks="$(printf '%s' "$to_wake" | jq -c '[.[].callbacks[]]')"
 wake_batch_ids="$(printf '%s' "$to_wake" | jq -c '[.[].batch_id]')"
 allowlist="$(printf '%s' "$state" | jq -c '.allowlist // []')"
 payload="$(jq -cn --argjson batches "$to_wake" --argjson messages "$wake_messages" \
   --argjson callbacks "$wake_callbacks" --argjson allowlist "$allowlist" \
-  --argjson batch_ids "$wake_batch_ids" \
-  '{batches: $batches, messages: $messages, callbacks: $callbacks, allowlist: $allowlist, batch_ids: $batch_ids}')"
+  --argjson batch_ids "$wake_batch_ids" --arg worker_id "$worker_id" \
+  '{batches: $batches, messages: $messages, callbacks: $callbacks, allowlist: $allowlist, batch_ids: $batch_ids, worker_id: $worker_id}')"
 log "messages_received" "$(jq -cn --argjson n "$(printf '%s' "$wake_messages" | jq -r 'length')" \
   --argjson c "$(printf '%s' "$wake_callbacks" | jq -r 'length')" '{count: $n, callbacks: $c}')"
 
-# Mark inflight BEFORE wake under lock; revert on wake failure.
+# Claim and lease were set atomically before constructing this payload.
 mapfile -t wake_id_arr < <(printf '%s' "$wake_batch_ids" | jq -r '.[]')
-python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" mark-processing --now "$now_s" "${wake_id_arr[@]}"
-# A worker needs time to start. Leave follow-ups for it instead of waking another
-# one per message; the marker expires after 90s if it never reports back. Batches
-# that always escalate end the worker, so they do not get a marker.
-if [[ "$(printf '%s' "$to_wake" | jq -r 'all(.[]; (.callbacks | length) == 0 and all(.messages[]; .media_kind == "text" and ((.text // "") | startswith("/") | not)))')" == "true" ]]; then
-  printf '{"worker_id": "starting", "started_at": %s, "last_heartbeat": %s}' "$now_s" "$((now_s + 30))" > "$WARM.tmp.$$" && mv "$WARM.tmp.$$" "$WARM"
-  chmod 600 "$WARM" 2>/dev/null || true
-fi
 if wake "telegram messages received" "$payload"; then
   : # unreachable on success: wake() exits 0 inside _hatch_hook_emit
 else
-  rm -f "$WARM"
   log "wake_failed" "$(jq -cn --argjson ids "$wake_batch_ids" '{batch_ids: $ids}')"
-  python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" mark-retry --now "$now_s" --reason "wake_failed" "${wake_id_arr[@]}"
+  python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" mark-retry --now "$(date +%s)" --worker-id "$worker_id" --reason "wake_failed" "${wake_id_arr[@]}"
 fi
