@@ -16,7 +16,7 @@
   },
   "polling": {
     "allowed_updates": ["message", "callback_query", "edited_message"],
-    "continuous": true
+    "continuous": false
   },
   "security": {
     "fail_closed_allowlist": true,

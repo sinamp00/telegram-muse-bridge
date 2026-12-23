@@ -44,8 +44,9 @@ TYPING_MAX_SECS=300
 STUCK_WATCHDOG_ENABLED="true"
 STUCK_THRESHOLD_SECS=240
 STUCK_HINT=""
-# Continuous polling: restart in place instead of exiting, so nobody is deaf for
-# poll_interval_secs between runs. The budget stays below script_timeout_secs.
+# Continuous polling: poll again in this process instead of exiting, so nobody is
+# deaf for poll_interval_secs between runs. The budget stays below
+# script_timeout_secs. Off unless config.json sets polling.continuous.
 CONTINUOUS="false"
 MAX_LOOP_SECS=480
 
@@ -192,26 +193,26 @@ touch_heartbeat() {
   chmod 600 "$HEARTBEAT" 2>/dev/null || true
 }
 
-LOOP_STARTED="${TB_LOOP_STARTED:-$(date +%s)}"
-POLL_PROGRESS=0
+LOOP_STARTED="$(date +%s)"
+loop_offset=""
 
-# End this run, or restart in place while continuous polling has budget left.
-# Never loops when the last poll made no progress, so it cannot spin.
-finish_or_continue() {
-  if [[ "$CONTINUOUS" == "true" && "$DRY" != "1" && "$POLL_PROGRESS" == "1" ]] \
-    && (( $(date +%s) - LOOP_STARTED < MAX_LOOP_SECS )); then
-    export TB_LOOP_STARTED="$LOOP_STARTED" TB_LOOP_OFFSET="${new_offset:-${offset:-}}"
-    exec bash "${BASH_SOURCE[0]}"
-  fi
-  silent "$1"
+# True while continuous polling may go around again. A poll that made no progress
+# never loops, so this cannot spin. The loop stays in one process on purpose:
+# re-executing the script would source the hook runtime twice, and a runtime that
+# redirects its output channel when sourced would then lose the wake.
+may_continue() {
+  [[ "$CONTINUOUS" == "true" && "$DRY" != "1" && "$POLL_PROGRESS" == "1" ]] \
+    && (( $(date +%s) - LOOP_STARTED < MAX_LOOP_SECS ))
 }
 
+while true; do
+POLL_PROGRESS=0
 state="$(hook_state_get)"
 offset="$(printf '%s' "$state" | jq -r '.offset // empty')"
-# A restarted run carries its cursor along, in case the hook runtime only
-# persists state when a run ends.
-if [[ "${TB_LOOP_OFFSET:-}" =~ ^[0-9]+$ ]] && (( TB_LOOP_OFFSET > ${offset:-0} )); then
-  offset="$TB_LOOP_OFFSET"
+# Carry the cursor across iterations, in case the hook runtime only persists
+# state when a run ends.
+if [[ "$loop_offset" =~ ^[0-9]+$ ]] && (( loop_offset > ${offset:-0} )); then
+  offset="$loop_offset"
   state="$(printf '%s' "$state" | jq -c --argjson off "$offset" '.offset = $off')"
   hook_state_set "$state"
 fi
@@ -475,6 +476,7 @@ if [[ "$DRY" != "1" ]]; then
   new_offset="$(printf '%s' "$raw" | jq -r '([.result[].update_id] | max) + 1')"
   new_state="$(printf '%s' "$state" | jq -c --argjson off "$new_offset" '.offset = $off')"
   hook_state_set "$new_state"
+  loop_offset="$new_offset"
 fi
 fi
 
@@ -485,7 +487,8 @@ fi
 to_wake="$(python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" reclaim-and-list --now "$now_s" --reclaim-secs "$RECLAIM_SECS")"
 
 if [[ "$(printf '%s' "$to_wake" | jq -r 'length')" == "0" ]]; then
-  finish_or_continue "no new telegram messages"
+  if may_continue; then continue; fi
+  silent "no new telegram messages"
 fi
 
 # --- warm worker owns queued batches while its heartbeat is fresh ---
@@ -494,7 +497,8 @@ if [[ -s "$WARM" ]]; then
   warm_hb="$(jq -r '.last_heartbeat // 0' "$WARM" 2>/dev/null || printf '0')"
   if [[ "$warm_hb" =~ ^[0-9]+$ ]] && (( now_s - warm_hb < 60 )); then
     log "warm_worker_active" "$(jq -cn --argjson n "$(printf '%s' "$to_wake" | jq -r 'length')" '{queued_batches: $n}')"
-    finish_or_continue "warm worker active"
+    if may_continue; then continue; fi
+    silent "warm worker active"
   fi
 fi
 
@@ -523,3 +527,5 @@ else
   log "wake_failed" "$(jq -cn --argjson ids "$wake_batch_ids" '{batch_ids: $ids}')"
   python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" mark-retry --now "$now_s" --reason "wake_failed" "${wake_id_arr[@]}"
 fi
+break
+done

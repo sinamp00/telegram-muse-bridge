@@ -246,18 +246,25 @@ class PollerTests(unittest.TestCase):
             "message_id": mid, "date": int(time.time()), "chat": {"id": 7}, "from": {"id": 7, "first_name": "A"},
             "text": f"m{mid}"}}]}))
 
-    def run_poller(self, durable=True):
-        d = self.dir.as_posix()
-        setter = f'printf "%s" "$1" > "{d}/state.json"' if durable else ":"
-        (self.dir / "rt.sh").write_text(
-            f'hook_state_get() {{ cat "{d}/state.json"; }}\nhook_state_set() {{ {setter}; }}\nlog() {{ :; }}\n'
-            f'silent() {{ printf "%s" "$1" > "{d}/silent.txt"; exit 0; }}\n'
-            f'wake() {{ printf "%s" "$2" > "{d}/wake.json"; exit 0; }}\n', newline="\n")
+    def runtime(self, body):
+        (self.dir / "rt.sh").write_text(body, newline="\n")
+
+    def execute(self):
         env = dict(os.environ, HOME=str(self.home), HATCH_HOOK_RUNTIME=(self.dir / "rt.sh").as_posix(), MOCK_DIR=str(self.dir))
         p = subprocess.run([BASH, (REPO / "hooks/telegram-bridge.template.sh").as_posix()], env=env,
                            capture_output=True, text=True, timeout=120)
         self.assertEqual(p.returncode, 0, p.stderr)
-        return [x for x in (self.dir / "calls.log").read_text().splitlines()]
+        return p
+
+    def run_poller(self, durable=True):
+        d = self.dir.as_posix()
+        setter = f'printf "%s" "$1" > "{d}/state.json"' if durable else ":"
+        self.runtime(
+            f'hook_state_get() {{ cat "{d}/state.json"; }}\nhook_state_set() {{ {setter}; }}\nlog() {{ :; }}\n'
+            f'silent() {{ printf "%s" "$1" > "{d}/silent.txt"; exit 0; }}\n'
+            f'wake() {{ printf "%s" "$2" > "{d}/wake.json"; exit 0; }}\n')
+        self.execute()
+        return (self.dir / "calls.log").read_text().splitlines()
 
     def test_wake_does_not_wait_for_reaction_and_carries_context(self):
         self.config()
@@ -286,6 +293,28 @@ class PollerTests(unittest.TestCase):
                 self.assertEqual([x.split("--offset ")[1] for x in polls], ["1", "11", "12"])
                 queued = json.loads((self.bridge / "queue/pending.json").read_text(encoding="utf-8"))
                 self.assertEqual([b["messages"][0]["message_id"] for b in queued], [100, 101])
+
+    def test_wake_after_continuing_still_reaches_the_host(self):
+        # A hook runtime may move stdout aside when it is sourced and emit its
+        # result there. Sourcing it twice in one run would lose that channel.
+        self.config(continuous=True)
+        self.update(1, 10, 100)
+        stranger = json.loads((self.dir / "u1.json").read_text())
+        stranger["result"][0]["message"]["from"]["id"] = 999
+        stranger["result"][0]["message"]["chat"]["id"] = 999
+        (self.dir / "u1.json").write_text(json.dumps(stranger))
+        self.update(2, 11, 101)
+        d = self.dir.as_posix()
+        self.runtime(f'''exec 3>&1 1>&2
+hook_state_get() {{ cat "{d}/state.json"; }}
+hook_state_set() {{ printf "%s" "$1" > "{d}/state.json"; }}
+log() {{ :; }}
+silent() {{ printf "SILENT" >&3; exit 0; }}
+wake() {{ printf "WAKE" >&3; : > "{d}/wake.json"; exit 0; }}
+''')
+        self.assertEqual(self.execute().stdout, "WAKE")
+        polls = [x for x in (self.dir / "calls.log").read_text().splitlines() if x.startswith("get-updates")]
+        self.assertEqual(len(polls), 2)
 
     def test_waiting_work_skips_the_long_poll(self):
         self.config()
