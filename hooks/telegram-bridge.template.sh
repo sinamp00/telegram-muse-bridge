@@ -27,6 +27,7 @@ if [[ ! -f "$ROUTER_BIN" ]]; then
   _SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   [[ -f "$_SELF_DIR/../telegram-bridge/bin/router.py" ]] && ROUTER_BIN="$_SELF_DIR/../telegram-bridge/bin/router.py"
 fi
+CONTEXT_BIN="${TELEGRAM_BRIDGE_CONTEXT:-$HOME/workspace/telegram-bridge/bin/batch_context.py}"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"
 CONFIG_FILE="$HOME/workspace/telegram-bridge/config.json"
 # 模板说明：把 YOUR_BOT_USERNAME 换成你自己 Bot 的用户名（不带 @），或在 config.json 中设置 bot_username。
@@ -42,6 +43,11 @@ TYPING_KEEPER_ENABLED="true"
 TYPING_MAX_SECS=300
 STUCK_WATCHDOG_ENABLED="true"
 STUCK_THRESHOLD_SECS=240
+STUCK_HINT=""
+# Continuous polling: restart in place instead of exiting, so nobody is deaf for
+# poll_interval_secs between runs. The budget stays below script_timeout_secs.
+CONTINUOUS="false"
+MAX_LOOP_SECS=480
 
 if [[ -s "$CONFIG_FILE" ]]; then
   cfg_bot="$(jq -r '.bot_username // empty' "$CONFIG_FILE" 2>/dev/null || true)"
@@ -62,6 +68,8 @@ if [[ -s "$CONFIG_FILE" ]]; then
   if [[ -n "$cfg_upd" ]]; then
     ALLOWED_UPDATES="$cfg_upd"
   fi
+  CONTINUOUS="$(jq -r 'if .polling.continuous == true then "true" else "false" end' "$CONFIG_FILE" 2>/dev/null || printf 'false')"
+  STUCK_HINT="$(jq -r '.companions.stuck_hint // empty' "$CONFIG_FILE" 2>/dev/null || true)"
 fi
 
 QUEUE_DIR="$HOME/workspace/telegram-bridge/queue"
@@ -184,14 +192,43 @@ touch_heartbeat() {
   chmod 600 "$HEARTBEAT" 2>/dev/null || true
 }
 
+LOOP_STARTED="${TB_LOOP_STARTED:-$(date +%s)}"
+POLL_PROGRESS=0
+
+# End this run, or restart in place while continuous polling has budget left.
+# Never loops when the last poll made no progress, so it cannot spin.
+finish_or_continue() {
+  if [[ "$CONTINUOUS" == "true" && "$DRY" != "1" && "$POLL_PROGRESS" == "1" ]] \
+    && (( $(date +%s) - LOOP_STARTED < MAX_LOOP_SECS )); then
+    export TB_LOOP_STARTED="$LOOP_STARTED" TB_LOOP_OFFSET="${new_offset:-${offset:-}}"
+    exec bash "${BASH_SOURCE[0]}"
+  fi
+  silent "$1"
+}
+
 state="$(hook_state_get)"
 offset="$(printf '%s' "$state" | jq -r '.offset // empty')"
+# A restarted run carries its cursor along, in case the hook runtime only
+# persists state when a run ends.
+if [[ "${TB_LOOP_OFFSET:-}" =~ ^[0-9]+$ ]] && (( TB_LOOP_OFFSET > ${offset:-0} )); then
+  offset="$TB_LOOP_OFFSET"
+  state="$(printf '%s' "$state" | jq -c --argjson off "$offset" '.offset = $off')"
+  hook_state_set "$state"
+fi
 
-args=(get-updates --timeout 25 --allowed-updates "$ALLOWED_UPDATES")
+# Work that is already waiting (released batch, due retry) must not sit behind a
+# 25s long poll.
+poll_timeout=25
+if [[ "$(jq -r --argjson now "$(date +%s)" 'any(.[]; .status == "PENDING" or .status == "queued" or (.status == "RETRY" and (.next_retry_at // 0) <= $now))' "$PENDING" 2>/dev/null || printf 'false')" == "true" ]]; then
+  poll_timeout=0
+fi
+
+args=(get-updates --timeout "$poll_timeout" --allowed-updates "$ALLOWED_UPDATES")
 if [[ -n "$offset" ]]; then
   args+=(--offset "$offset")
 fi
 
+poll_started="$(date +%s)"
 if ! raw="$(python3 "$HELPER" "${args[@]}" 2>/dev/null)"; then
   touch_heartbeat 0
   log "fetch_failed" '{}'
@@ -226,6 +263,11 @@ now_s="$(date +%s)"
 touch_heartbeat
 
 count="$(printf '%s' "$raw" | jq -r '.result | length' 2>/dev/null || printf '0')"
+
+# An empty long poll that really waited is progress; an instant empty one is not.
+if [[ "$count" == "0" ]] && (( now_s - poll_started >= 5 )); then
+  POLL_PROGRESS=1
+fi
 
 if [[ "$count" != "0" ]]; then
 # First-run backlog guard: when offset is empty on initial setup, advance the
@@ -315,6 +357,7 @@ all_new_keys="$(jq -cn --argjson a "$new_msg_keys" --argjson b "$new_cb_keys" '$
 if [[ "$DRY" != "1" && "$(printf '%s' "$all_new_keys" | jq -r 'length')" != "0" ]]; then
   jq_write_locked "$SEEN" --argjson keys "$all_new_keys" --argjson now "$now_s" \
     '. + [$keys[] | {key: ., ts: $now}] | sort_by(.ts) | .[-500:]'
+  POLL_PROGRESS=1
 fi
 
 # --- 3-way zero-token router (DROP / AMBIENT / WAKE) ---
@@ -392,26 +435,30 @@ if [[ "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" || "$(printf '%s'
   printf '%s' "$new_batches" | python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" enqueue --now "$now_s" >/dev/null
 fi
 
-# Light "typing..." in each (chat_id, message_thread_id) bucket. Best-effort only.
-if [[ "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" ]]; then
-  while IFS=$'\t' read -r cid tid; do
-    [[ -n "$cid" ]] || continue
-    if [[ -n "$tid" && "$tid" != "null" ]]; then
-      python3 "$HELPER" send-chat-action --chat-id "$cid" --message-thread-id "$tid" --action typing >/dev/null 2>&1 || true
-    else
-      python3 "$HELPER" send-chat-action --chat-id "$cid" --action typing >/dev/null 2>&1 || true
-    fi
-  done < <(printf '%s' "$new_messages" | jq -r 'unique_by([.chat_id, .message_thread_id])[] | "\(.chat_id)\t\(.message_thread_id // "")"')
+# "typing..." and the ack reaction are cosmetic network calls, so they run in the
+# background and never delay the wake. typing_keeper.py (below) sends its first
+# "typing..." immediately, so a separate one is only needed without it.
+if [[ "$DRY" != "1" && "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" ]]; then
+  if [[ "$TYPING_KEEPER_ENABLED" != "true" || ! -f "$HOME/workspace/telegram-bridge/bin/typing_keeper.py" ]]; then
+    while IFS=$'\t' read -r cid tid; do
+      [[ -n "$cid" ]] || continue
+      tid_args=()
+      if [[ -n "$tid" && "$tid" != "null" ]]; then tid_args=(--message-thread-id "$tid"); fi
+      nohup python3 "$HELPER" send-chat-action --chat-id "$cid" "${tid_args[@]}" --action typing >/dev/null 2>&1 </dev/null 8>&- &
+    done < <(printf '%s' "$new_messages" | jq -r 'unique_by([.chat_id, .message_thread_id])[] | "\(.chat_id)\t\(.message_thread_id // "")"')
+  fi
   if [[ "$ACK_REACTIONS" == "true" ]]; then
-    while IFS=$'	' read -r cid mid; do
+    while IFS=$'\t' read -r cid mid; do
       [[ -n "$cid" && -n "$mid" ]] || continue
-      python3 "$HELPER" react --chat-id "$cid" --message-id "$mid" --emoji "👀" >/dev/null 2>&1 || true
+      nohup python3 "$HELPER" react --chat-id "$cid" --message-id "$mid" --emoji "👀" >/dev/null 2>&1 </dev/null 8>&- &
     done < <(printf '%s' "$new_messages" | jq -r '.[] | select(.media_kind != "service") | "\(.chat_id)\t\(.message_id)"')
   fi
 fi
 
 if [[ "$DRY" != "1" && "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" ]]; then
   _BIN_DIR="$HOME/workspace/telegram-bridge/bin"
+  hint_args=()
+  if [[ -n "$STUCK_HINT" ]]; then hint_args=(--hint "$STUCK_HINT"); fi
   while IFS=$'\t' read -r cid tid mid; do
     [[ -n "$cid" && -n "$mid" ]] || continue
     [[ "$tid" == "-" ]] && tid=""
@@ -419,7 +466,7 @@ if [[ "$DRY" != "1" && "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" 
       nohup python3 "$_BIN_DIR/typing_keeper.py" --chat-id "$cid" --message-id "$mid" --thread-id "${tid:-null}" --max-secs "$TYPING_MAX_SECS" >/dev/null 2>&1 </dev/null 8>&- &
     fi
     if [[ "$STUCK_WATCHDOG_ENABLED" == "true" && -f "$_BIN_DIR/stuck_watchdog.py" ]]; then
-      nohup python3 "$_BIN_DIR/stuck_watchdog.py" --chat-id "$cid" --message-id "$mid" --thread-id "${tid:-null}" --threshold "$STUCK_THRESHOLD_SECS" >/dev/null 2>&1 </dev/null 8>&- &
+      nohup python3 "$_BIN_DIR/stuck_watchdog.py" --chat-id "$cid" --message-id "$mid" --thread-id "${tid:-null}" --threshold "$STUCK_THRESHOLD_SECS" "${hint_args[@]}" >/dev/null 2>&1 </dev/null 8>&- &
     fi
   done < <(printf '%s' "$new_messages" | jq -r '[.[] | select(.media_kind != "service")] | group_by([.chat_id, .message_thread_id])[] | max_by(.message_id) | "\(.chat_id)\t\(.message_thread_id // "-")\t\(.message_id)"')
 fi
@@ -438,7 +485,7 @@ fi
 to_wake="$(python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" reclaim-and-list --now "$now_s" --reclaim-secs "$RECLAIM_SECS")"
 
 if [[ "$(printf '%s' "$to_wake" | jq -r 'length')" == "0" ]]; then
-  silent "no new telegram messages"
+  finish_or_continue "no new telegram messages"
 fi
 
 # --- warm worker owns queued batches while its heartbeat is fresh ---
@@ -447,8 +494,13 @@ if [[ -s "$WARM" ]]; then
   warm_hb="$(jq -r '.last_heartbeat // 0' "$WARM" 2>/dev/null || printf '0')"
   if [[ "$warm_hb" =~ ^[0-9]+$ ]] && (( now_s - warm_hb < 60 )); then
     log "warm_worker_active" "$(jq -cn --argjson n "$(printf '%s' "$to_wake" | jq -r 'length')" '{queued_batches: $n}')"
-    silent "warm worker active"
+    finish_or_continue "warm worker active"
   fi
+fi
+
+# Hand the worker its chat context up front, so it needs no file reads first.
+if [[ -f "$CONTEXT_BIN" ]] && with_ctx="$(printf '%s' "$to_wake" | python3 "$CONTEXT_BIN" --base-dir "$HOME/workspace/telegram-bridge" 2>/dev/null)" && [[ -n "$with_ctx" ]]; then
+  to_wake="$with_ctx"
 fi
 
 wake_messages="$(printf '%s' "$to_wake" | jq -c '[.[].messages[]]')"

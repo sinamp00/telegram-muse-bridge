@@ -43,7 +43,7 @@ Telegram ── long-poll getUpdates (.watch.lock 单消费者) ──> telegram
 - **空闲时段（无消息）**：**0 LLM Token**（纯 Bash/Python 长轮询，`silent` 退出不唤醒模型）。
 - **多 Bot 群聊无关消息（实测 100 条）**：**0 LLM Token**（`router.py` 直接写入 `ambient/<bot_id>/<chat_id>[-t<tid>].jsonl` 环形缓冲，不进入 `pending.json`）。
 - **持续 `typing` 与审批卡死提醒**：**0 LLM Token**（独立后台伴侣脚本直接轮询本地状态文件）。
-- **连续追问**：`warm-wait.sh` 1 秒热接单，省去重复冷启动系统提示词开销。
+- **连续追问**：`reply.py --then-wait` / `warm-wait.sh` 约 0.2 秒热接单，省去重复冷启动系统提示词开销。
 
 ---
 
