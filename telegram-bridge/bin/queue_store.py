@@ -22,6 +22,11 @@ from contextlib import contextmanager
 
 DEFAULT_QUEUE_DIR = os.path.expanduser("~/workspace/telegram-bridge/queue")
 DONE_HISTORY_CAP = 200
+# One value for every consumer. The poller and the warm worker used to disagree
+# (600s vs 120s), so a warm worker re-queued long jobs that were still running.
+DEFAULT_RECLAIM_SECS = 600
+WARM_HEARTBEAT_SECS = 5.0
+WARM_FULL_CHECK_SECS = 5.0
 
 
 def _fsync_dir(dir_path):
@@ -221,28 +226,139 @@ def cmd_reclaim_and_list(queue_dir, now, reclaim_secs):
     dl_path = os.path.join(queue_dir, "dead_letter.jsonl")
     with queue_lock(queue_dir):
         items = _load_pending(pending_path)
+        before = json.dumps(items, sort_keys=True)
         kept, _ = _reclaim_and_promote_unlocked(items, now, reclaim_secs, dl_path)
-        _atomic_write_json(pending_path, kept)
+        if json.dumps(kept, sort_keys=True) != before:
+            _atomic_write_json(pending_path, kept)
         ready = [b for b in kept if b.get("status") == "PENDING"]
     print(json.dumps(ready, ensure_ascii=False))
     return 0
 
 
-def cmd_claim_pending(queue_dir, now, reclaim_secs):
+def claim_pending(queue_dir, now, reclaim_secs, claimed_by=None):
+    """Atomically move every ready batch to PROCESSING and return them.
+
+    Writes (and fsyncs) only when something changed: this runs in an idle loop.
+    """
     pending_path = os.path.join(queue_dir, "pending.json")
     dl_path = os.path.join(queue_dir, "dead_letter.jsonl")
     with queue_lock(queue_dir):
         items = _load_pending(pending_path)
+        before = json.dumps(items, sort_keys=True)
         kept, _ = _reclaim_and_promote_unlocked(items, now, reclaim_secs, dl_path)
         claimed = []
         for b in kept:
             if b.get("status") == "PENDING":
                 b["status"] = "PROCESSING"
                 b["woken_at"] = now
+                if claimed_by:
+                    b["claimed_by"] = claimed_by
                 claimed.append(b)
-        _atomic_write_json(pending_path, kept)
+        if json.dumps(kept, sort_keys=True) != before:
+            _atomic_write_json(pending_path, kept)
+    return claimed
+
+
+def cmd_claim_pending(queue_dir, now, reclaim_secs):
+    claimed = claim_pending(queue_dir, now, reclaim_secs)
     print(json.dumps(claimed, ensure_ascii=False))
     return 0 if claimed else 1
+
+
+def _read_marker(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_marker(path, worker_id, started_at, now):
+    # No fsync: a lost heartbeat is harmless, and this repeats while idle.
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"worker_id": worker_id, "started_at": started_at, "last_heartbeat": now}, fh)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _signature(path):
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def wait_pending(queue_dir, worker_id, idle_secs, total_secs, reclaim_secs=DEFAULT_RECLAIM_SECS, poll_secs=0.2):
+    """Block until batches are ready. Returns (claimed, "claimed"|"idle"|"total").
+
+    Between messages this costs one stat() per tick: the queue is locked and
+    parsed only when the file changed, or every few seconds for due retries.
+    """
+    os.makedirs(queue_dir, exist_ok=True)
+    pending_path = os.path.join(queue_dir, "pending.json")
+    marker = os.path.join(queue_dir, "warm.json")
+    call_start = time.time()
+    prev = _read_marker(marker)
+    started_at = int(call_start)
+    if prev.get("worker_id") == worker_id and isinstance(prev.get("started_at"), int):
+        started_at = prev["started_at"] or started_at
+
+    def drop_marker():
+        if _read_marker(marker).get("worker_id") == worker_id:
+            try:
+                os.unlink(marker)
+            except OSError:
+                pass
+
+    last_sig, last_beat, last_check = object(), 0.0, 0.0
+    try:
+        while True:
+            now = time.time()
+            if now - last_beat >= WARM_HEARTBEAT_SECS:
+                _write_marker(marker, worker_id, started_at, int(now))
+                last_beat = now
+            sig = _signature(pending_path)
+            if sig != last_sig or now - last_check >= WARM_FULL_CHECK_SECS:
+                last_sig, last_check = sig, now
+                claimed = claim_pending(queue_dir, int(now), reclaim_secs, "warm")
+                if claimed:
+                    return claimed, "claimed"
+            reason = None
+            if now - started_at >= total_secs:
+                reason = "total"
+            elif now - call_start >= idle_secs:
+                reason = "idle"
+            if reason:
+                # Release ownership first, then look once more: the poller enqueues
+                # before it checks the marker, so nothing can fall between the two.
+                drop_marker()
+                claimed = claim_pending(queue_dir, int(time.time()), reclaim_secs, "warm")
+                return claimed, ("claimed" if claimed else reason)
+            time.sleep(poll_secs)
+    finally:
+        drop_marker()
+
+
+def with_context(batches, queue_dir):
+    """Attach chat context when batch_context.py is installed; never fail on it."""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import batch_context
+
+        return batch_context.attach(batches, os.path.dirname(os.path.abspath(queue_dir)))
+    except Exception:
+        return batches
+
+
+def cmd_wait_pending(queue_dir, worker_id, idle_secs, total_secs, reclaim_secs):
+    claimed, reason = wait_pending(queue_dir, worker_id, idle_secs, total_secs, reclaim_secs)
+    if claimed:
+        print(json.dumps(with_context(claimed, queue_dir), ensure_ascii=False))
+        return 0
+    return 3 if reason == "total" else 2
 
 
 def cmd_mark_processing(queue_dir, batch_ids, now):
@@ -351,11 +467,17 @@ def main():
 
     p_rec = sub.add_parser("reclaim-and-list")
     p_rec.add_argument("--now", type=int, default=None)
-    p_rec.add_argument("--reclaim-secs", type=int, default=120)
+    p_rec.add_argument("--reclaim-secs", type=int, default=DEFAULT_RECLAIM_SECS)
 
     p_clm = sub.add_parser("claim-pending")
     p_clm.add_argument("--now", type=int, default=None)
-    p_clm.add_argument("--reclaim-secs", type=int, default=120)
+    p_clm.add_argument("--reclaim-secs", type=int, default=DEFAULT_RECLAIM_SECS)
+
+    p_wait = sub.add_parser("wait-pending")
+    p_wait.add_argument("--worker-id", required=True)
+    p_wait.add_argument("--idle-secs", type=int, default=180)
+    p_wait.add_argument("--total-secs", type=int, default=600)
+    p_wait.add_argument("--reclaim-secs", type=int, default=DEFAULT_RECLAIM_SECS)
 
     p_proc = sub.add_parser("mark-processing")
     p_proc.add_argument("--now", type=int, default=None)
@@ -384,6 +506,8 @@ def main():
         return cmd_reclaim_and_list(args.queue_dir, now, args.reclaim_secs)
     if args.cmd == "claim-pending":
         return cmd_claim_pending(args.queue_dir, now, args.reclaim_secs)
+    if args.cmd == "wait-pending":
+        return cmd_wait_pending(args.queue_dir, args.worker_id, args.idle_secs, args.total_secs, args.reclaim_secs)
     if args.cmd == "mark-processing":
         return cmd_mark_processing(args.queue_dir, args.batch_ids, now)
     if args.cmd == "mark-done":

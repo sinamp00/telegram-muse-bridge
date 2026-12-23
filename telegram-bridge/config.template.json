@@ -15,7 +15,8 @@
     "per_group_policy": false
   },
   "polling": {
-    "allowed_updates": ["message", "callback_query", "edited_message"]
+    "allowed_updates": ["message", "callback_query", "edited_message"],
+    "continuous": true
   },
   "security": {
     "fail_closed_allowlist": true,
@@ -36,7 +37,8 @@
     "typing_keeper_enabled": true,
     "typing_max_secs": 300,
     "stuck_watchdog_enabled": true,
-    "stuck_threshold_secs": 240
+    "stuck_threshold_secs": 240,
+    "stuck_hint": ""
   },
   "notifications": {
     "default_chat_id": "",
