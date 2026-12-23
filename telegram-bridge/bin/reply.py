@@ -145,6 +145,10 @@ def main():
 
     chat_id, thread_id = str(batch["chat_id"]), batch.get("message_thread_id")
     state_path = record_state.state_path(state_dir, chat_id, thread_id)
+    # Two workers may hold the same message; only one may check and send at a time.
+    os.makedirs(os.path.join(queue_dir, "keepers"), exist_ok=True)
+    send_lock = open(os.path.join(queue_dir, "keepers", f"reply_{chat_id}.lock"), "a+")
+    queue_store.fcntl.flock(send_lock.fileno(), queue_store.fcntl.LOCK_EX)
     done = handled_keys(state_path)
     messages = [by_id[i] for i in dict.fromkeys(args.message_id) if f"m:{chat_id}:{i}" not in done]
 
@@ -171,6 +175,7 @@ def main():
         record_metrics(os.path.join(queue_dir, "metrics.jsonl"), batch, messages, replied_at)
         result["message_ids"] = ids
 
+    send_lock.close()
     done = handled_keys(state_path)
     remaining = [i for i in by_id if i not in args.skip and f"m:{chat_id}:{i}" not in done]
     result["remaining_message_ids"] = remaining
@@ -181,6 +186,12 @@ def main():
             claimed, reason = queue_store.wait_pending(queue_dir, args.then_wait, args.idle_secs, args.total_secs)
             result["next_batches"] = queue_store.with_context(claimed, queue_dir)
             result["wait"] = reason
+        else:
+            # This worker may be finishing: let the next message wake a new one.
+            try:
+                os.unlink(os.path.join(queue_dir, "warm.json"))
+            except OSError:
+                pass
     return out(0, **result)
 
 

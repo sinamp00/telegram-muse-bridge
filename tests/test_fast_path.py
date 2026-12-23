@@ -106,6 +106,21 @@ class ReplyTests(Base):
         _, out = self.reply("--batch-id", "b1", "--message-id", "2", "--skip", "3")
         self.assertTrue(out["acked"])
 
+    def test_final_reply_clears_the_marker(self):
+        self.seed(batch("b1", message(1)))
+        (self.queue / "warm.json").write_text("{}")
+        self.reply("--batch-id", "b1", "--message-id", "1")
+        self.assertFalse((self.queue / "warm.json").exists())
+
+    def test_two_workers_with_the_same_message_send_once(self):
+        self.seed(batch("b1", message(1), message(2)))
+        threads = [threading.Thread(target=self.reply, args=("--batch-id", "b1", "--message-id", "1")) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(self.sent()), 1)
+
     def test_unconfirmed_send_is_neither_recorded_nor_acked(self):
         for mode in ("unknown", "raise"):
             self.seed(batch("b1", message(1)))
@@ -182,6 +197,14 @@ class WarmWaitTests(Base):
         self.assertEqual((claimed[0]["batch_id"], reason), ("edge", "claimed"))
 
 
+    def test_marker_stays_while_the_worker_answers(self):
+        self.seed(batch("n", message(1), status="PENDING"))
+        queue_store.wait_pending(str(self.queue), "w", 5, 10)
+        marker = json.loads((self.queue / "warm.json").read_text(encoding="utf-8"))
+        self.assertEqual(marker["worker_id"], "w")
+        self.assertLess(time.time() - marker["last_heartbeat"], 5)
+
+
 class ContextTests(Base):
     def test_context_is_bounded_and_marks_handled(self):
         (self.base / "state").mkdir()
@@ -236,15 +259,15 @@ class PollerTests(unittest.TestCase):
         (hdir / "telegram_bot.py").write_text(POLL_HELPER, encoding="utf-8")
         (self.dir / "state.json").write_text('{"offset": 1, "allowlist": [7]}')
 
-    def config(self, **polling):
+    def config(self, ack=True):
         (self.bridge / "config.json").write_text(json.dumps({
-            "bot_username": "b", "polling": polling,
+            "bot_username": "b", "features": {"ack_reactions": ack},
             "companions": {"typing_keeper_enabled": False, "stuck_watchdog_enabled": False}}))
 
-    def update(self, n, uid, mid):
+    def update(self, n, uid, mid, text="hello"):
         (self.dir / f"u{n}.json").write_text(json.dumps({"ok": True, "result": [{"update_id": uid, "message": {
             "message_id": mid, "date": int(time.time()), "chat": {"id": 7}, "from": {"id": 7, "first_name": "A"},
-            "text": f"m{mid}"}}]}))
+            "text": text}}]}))
 
     def runtime(self, body):
         (self.dir / "rt.sh").write_text(body, newline="\n")
@@ -256,11 +279,10 @@ class PollerTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         return p
 
-    def run_poller(self, durable=True):
+    def run_poller(self):
         d = self.dir.as_posix()
-        setter = f'printf "%s" "$1" > "{d}/state.json"' if durable else ":"
         self.runtime(
-            f'hook_state_get() {{ cat "{d}/state.json"; }}\nhook_state_set() {{ {setter}; }}\nlog() {{ :; }}\n'
+            f'hook_state_get() {{ cat "{d}/state.json"; }}\nhook_state_set() {{ printf "%s" "$1" > "{d}/state.json"; }}\nlog() {{ :; }}\n'
             f'silent() {{ printf "%s" "$1" > "{d}/silent.txt"; exit 0; }}\n'
             f'wake() {{ printf "%s" "$2" > "{d}/wake.json"; exit 0; }}\n')
         self.execute()
@@ -277,44 +299,34 @@ class PollerTests(unittest.TestCase):
             time.sleep(0.1)
         self.assertIn("react-after-wake", (self.dir / "calls.log").read_text())
 
-    def test_continuous_polling_keeps_listening_beside_a_warm_worker(self):
-        for durable in (True, False):
-            with self.subTest(durable_hook_state=durable):
-                (self.dir / "calls.log").unlink(missing_ok=True)
-                (self.dir / "state.json").write_text('{"offset": 1, "allowlist": [7]}')
-                for f in ("pending", "seen"):
-                    (self.bridge / f"queue/{f}.json").write_text("[]")
-                self.config(continuous=True)
-                self.update(1, 10, 100)
-                self.update(2, 11, 101)
-                (self.bridge / "queue/warm.json").write_text(json.dumps(
-                    {"worker_id": "w", "started_at": 1, "last_heartbeat": int(time.time()) + 60}))
-                polls = [x for x in self.run_poller(durable) if x.startswith("get-updates")]
-                self.assertEqual([x.split("--offset ")[1] for x in polls], ["1", "11", "12"])
-                queued = json.loads((self.bridge / "queue/pending.json").read_text(encoding="utf-8"))
-                self.assertEqual([b["messages"][0]["message_id"] for b in queued], [100, 101])
+    def payload_ids(self):
+        return json.loads((self.dir / "wake.json").read_text(encoding="utf-8"))["batch_ids"]
 
-    def test_wake_after_continuing_still_reaches_the_host(self):
-        # A hook runtime may move stdout aside when it is sourced and emit its
-        # result there. Sourcing it twice in one run would lose that channel.
-        self.config(continuous=True)
+    def test_follow_up_is_left_for_the_worker_that_is_starting(self):
+        self.config(ack=False)
         self.update(1, 10, 100)
-        stranger = json.loads((self.dir / "u1.json").read_text())
-        stranger["result"][0]["message"]["from"]["id"] = 999
-        stranger["result"][0]["message"]["chat"]["id"] = 999
-        (self.dir / "u1.json").write_text(json.dumps(stranger))
+        self.run_poller()
+        first = self.payload_ids()
         self.update(2, 11, 101)
-        d = self.dir.as_posix()
-        self.runtime(f'''exec 3>&1 1>&2
-hook_state_get() {{ cat "{d}/state.json"; }}
-hook_state_set() {{ printf "%s" "$1" > "{d}/state.json"; }}
-log() {{ :; }}
-silent() {{ printf "SILENT" >&3; exit 0; }}
-wake() {{ printf "WAKE" >&3; : > "{d}/wake.json"; exit 0; }}
-''')
-        self.assertEqual(self.execute().stdout, "WAKE")
-        polls = [x for x in (self.dir / "calls.log").read_text().splitlines() if x.startswith("get-updates")]
-        self.assertEqual(len(polls), 2)
+        self.run_poller()
+        self.assertEqual(self.payload_ids(), first, "no second worker")
+        self.assertEqual((self.dir / "silent.txt").read_text(), "warm worker active")
+        claimed, _ = queue_store.wait_pending(str(self.bridge / "queue"), "w", 5, 10)
+        self.assertEqual([b["messages"][0]["message_id"] for b in claimed], [101])
+
+    def test_expired_marker_wakes_a_new_worker(self):
+        self.config(ack=False)
+        (self.bridge / "queue/warm.json").write_text(json.dumps(
+            {"worker_id": "dead", "started_at": 1, "last_heartbeat": int(time.time()) - 61}))
+        self.update(1, 10, 100)
+        self.run_poller()
+        self.assertEqual(len(self.payload_ids()), 1)
+
+    def test_escalating_message_does_not_hold_back_the_next_one(self):
+        self.config(ack=False)
+        self.update(1, 10, 100, text="/status")
+        self.run_poller()
+        self.assertFalse((self.bridge / "queue/warm.json").exists())
 
     def test_waiting_work_skips_the_long_poll(self):
         self.config()

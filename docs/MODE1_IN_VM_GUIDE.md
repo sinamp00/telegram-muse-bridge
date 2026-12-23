@@ -80,7 +80,7 @@ Muse reads [`AGENTS.md`](AGENTS.md) and sets up the scripts, `0700`/`0600` permi
 │       ├── record-state.py                    # Per-topic state, transcript.md, /activation & /new archive-reset
 │       ├── reply.py                           # One-step reply: dedupe, send, record, metrics, ack, optional warm wait
 │       ├── batch_context.py                   # Attaches bounded chat context to wake payloads
-│       ├── warm-wait.sh                       # ~0.2s hot follow-up wait loop (clears warm.json on claim)
+│       ├── warm-wait.sh                       # ~0.2s hot follow-up wait loop (warm.json marks the active worker)
 │       ├── ack-batch.sh / release-batch.sh    # Queue DONE / instant RETRY helpers
 │       ├── notify.py                          # Proactive Telegram push CLI
 │       ├── metrics.py                         # End-to-end latency recorder & P50/P95 reporter
