@@ -44,10 +44,6 @@ TYPING_MAX_SECS=300
 STUCK_WATCHDOG_ENABLED="true"
 STUCK_THRESHOLD_SECS=240
 STUCK_HINT=""
-# Continuous polling: restart in place instead of exiting, so nobody is deaf for
-# poll_interval_secs between runs. The budget stays below script_timeout_secs.
-CONTINUOUS="false"
-MAX_LOOP_SECS=480
 
 if [[ -s "$CONFIG_FILE" ]]; then
   cfg_bot="$(jq -r '.bot_username // empty' "$CONFIG_FILE" 2>/dev/null || true)"
@@ -68,7 +64,6 @@ if [[ -s "$CONFIG_FILE" ]]; then
   if [[ -n "$cfg_upd" ]]; then
     ALLOWED_UPDATES="$cfg_upd"
   fi
-  CONTINUOUS="$(jq -r 'if .polling.continuous == true then "true" else "false" end' "$CONFIG_FILE" 2>/dev/null || printf 'false')"
   STUCK_HINT="$(jq -r '.companions.stuck_hint // empty' "$CONFIG_FILE" 2>/dev/null || true)"
 fi
 
@@ -192,35 +187,25 @@ touch_heartbeat() {
   chmod 600 "$HEARTBEAT" 2>/dev/null || true
 }
 
-LOOP_STARTED="${TB_LOOP_STARTED:-$(date +%s)}"
-POLL_PROGRESS=0
-
-# End this run, or restart in place while continuous polling has budget left.
-# Never loops when the last poll made no progress, so it cannot spin.
-finish_or_continue() {
-  if [[ "$CONTINUOUS" == "true" && "$DRY" != "1" && "$POLL_PROGRESS" == "1" ]] \
-    && (( $(date +%s) - LOOP_STARTED < MAX_LOOP_SECS )); then
-    export TB_LOOP_STARTED="$LOOP_STARTED" TB_LOOP_OFFSET="${new_offset:-${offset:-}}"
-    exec bash "${BASH_SOURCE[0]}"
-  fi
-  silent "$1"
+WARM="$QUEUE_DIR/warm.json"
+# A worker is waiting for messages, answering one, or just starting.
+warm_worker_active() {
+  local hb
+  [[ -s "$WARM" ]] || return 1
+  hb="$(jq -r '.last_heartbeat // 0' "$WARM" 2>/dev/null || printf '0')"
+  [[ "$hb" =~ ^[0-9]+$ ]] && (( $1 - hb < 60 ))
 }
 
 state="$(hook_state_get)"
 offset="$(printf '%s' "$state" | jq -r '.offset // empty')"
-# A restarted run carries its cursor along, in case the hook runtime only
-# persists state when a run ends.
-if [[ "${TB_LOOP_OFFSET:-}" =~ ^[0-9]+$ ]] && (( TB_LOOP_OFFSET > ${offset:-0} )); then
-  offset="$TB_LOOP_OFFSET"
-  state="$(printf '%s' "$state" | jq -c --argjson off "$offset" '.offset = $off')"
-  hook_state_set "$state"
-fi
 
 # Work that is already waiting (released batch, due retry) must not sit behind a
 # 25s long poll.
 poll_timeout=25
 if [[ "$(jq -r --argjson now "$(date +%s)" 'any(.[]; .status == "PENDING" or .status == "queued" or (.status == "RETRY" and (.next_retry_at // 0) <= $now))' "$PENDING" 2>/dev/null || printf 'false')" == "true" ]]; then
   poll_timeout=0
+  # A busy worker will collect it: keep listening briefly instead of spinning.
+  if warm_worker_active "$(date +%s)"; then poll_timeout=4; fi
 fi
 
 args=(get-updates --timeout "$poll_timeout" --allowed-updates "$ALLOWED_UPDATES")
@@ -228,7 +213,6 @@ if [[ -n "$offset" ]]; then
   args+=(--offset "$offset")
 fi
 
-poll_started="$(date +%s)"
 if ! raw="$(python3 "$HELPER" "${args[@]}" 2>/dev/null)"; then
   touch_heartbeat 0
   log "fetch_failed" '{}'
@@ -263,11 +247,6 @@ now_s="$(date +%s)"
 touch_heartbeat
 
 count="$(printf '%s' "$raw" | jq -r '.result | length' 2>/dev/null || printf '0')"
-
-# An empty long poll that really waited is progress; an instant empty one is not.
-if [[ "$count" == "0" ]] && (( now_s - poll_started >= 5 )); then
-  POLL_PROGRESS=1
-fi
 
 if [[ "$count" != "0" ]]; then
 # First-run backlog guard: when offset is empty on initial setup, advance the
@@ -357,7 +336,6 @@ all_new_keys="$(jq -cn --argjson a "$new_msg_keys" --argjson b "$new_cb_keys" '$
 if [[ "$DRY" != "1" && "$(printf '%s' "$all_new_keys" | jq -r 'length')" != "0" ]]; then
   jq_write_locked "$SEEN" --argjson keys "$all_new_keys" --argjson now "$now_s" \
     '. + [$keys[] | {key: ., ts: $now}] | sort_by(.ts) | .[-500:]'
-  POLL_PROGRESS=1
 fi
 
 # --- 3-way zero-token router (DROP / AMBIENT / WAKE) ---
@@ -485,17 +463,13 @@ fi
 to_wake="$(python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" reclaim-and-list --now "$now_s" --reclaim-secs "$RECLAIM_SECS")"
 
 if [[ "$(printf '%s' "$to_wake" | jq -r 'length')" == "0" ]]; then
-  finish_or_continue "no new telegram messages"
+  silent "no new telegram messages"
 fi
 
-# --- warm worker owns queued batches while its heartbeat is fresh ---
-WARM="$QUEUE_DIR/warm.json"
-if [[ -s "$WARM" ]]; then
-  warm_hb="$(jq -r '.last_heartbeat // 0' "$WARM" 2>/dev/null || printf '0')"
-  if [[ "$warm_hb" =~ ^[0-9]+$ ]] && (( now_s - warm_hb < 60 )); then
-    log "warm_worker_active" "$(jq -cn --argjson n "$(printf '%s' "$to_wake" | jq -r 'length')" '{queued_batches: $n}')"
-    finish_or_continue "warm worker active"
-  fi
+# --- the active worker owns queued batches while its marker is fresh ---
+if warm_worker_active "$now_s"; then
+  log "warm_worker_active" "$(jq -cn --argjson n "$(printf '%s' "$to_wake" | jq -r 'length')" '{queued_batches: $n}')"
+  silent "warm worker active"
 fi
 
 # Hand the worker its chat context up front, so it needs no file reads first.
@@ -517,9 +491,17 @@ log "messages_received" "$(jq -cn --argjson n "$(printf '%s' "$wake_messages" | 
 # Mark inflight BEFORE wake under lock; revert on wake failure.
 mapfile -t wake_id_arr < <(printf '%s' "$wake_batch_ids" | jq -r '.[]')
 python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" mark-processing --now "$now_s" "${wake_id_arr[@]}"
+# A worker needs time to start. Leave follow-ups for it instead of waking another
+# one per message; the marker expires after 90s if it never reports back. Batches
+# that always escalate end the worker, so they do not get a marker.
+if [[ "$(printf '%s' "$to_wake" | jq -r 'all(.[]; (.callbacks | length) == 0 and all(.messages[]; .media_kind == "text" and ((.text // "") | startswith("/") | not)))')" == "true" ]]; then
+  printf '{"worker_id": "starting", "started_at": %s, "last_heartbeat": %s}' "$now_s" "$((now_s + 30))" > "$WARM.tmp.$$" && mv "$WARM.tmp.$$" "$WARM"
+  chmod 600 "$WARM" 2>/dev/null || true
+fi
 if wake "telegram messages received" "$payload"; then
   : # unreachable on success: wake() exits 0 inside _hatch_hook_emit
 else
+  rm -f "$WARM"
   log "wake_failed" "$(jq -cn --argjson ids "$wake_batch_ids" '{batch_ids: $ids}')"
   python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" mark-retry --now "$now_s" --reason "wake_failed" "${wake_id_arr[@]}"
 fi

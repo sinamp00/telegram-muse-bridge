@@ -147,7 +147,8 @@ class TestQueueAndPollBridge(unittest.TestCase):
                 "--worker-id", "w1", "--idle-secs", "5", "--total-secs", "10", "--queue-dir", str(qdir),
             ], capture_output=True, text=True, check=True)
             self.assertEqual(json.loads(p.stdout)[0]["batch_id"], "b1")
-            self.assertFalse((qdir / "warm.json").exists())
+            # The marker stays while the worker answers, so follow-ups are left for it.
+            self.assertEqual(json.loads((qdir / "warm.json").read_text())["worker_id"], "w1")
 
     def test_prefilter_ambient_handoff_and_overlap_lock(self):
         with tempfile.TemporaryDirectory() as tmp:

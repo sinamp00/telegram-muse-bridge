@@ -15,8 +15,7 @@
     "per_group_policy": false
   },
   "polling": {
-    "allowed_updates": ["message", "callback_query", "edited_message"],
-    "continuous": true
+    "allowed_updates": ["message", "callback_query", "edited_message"]
   },
   "security": {
     "fail_closed_allowlist": true,

@@ -313,6 +313,12 @@ def wait_pending(queue_dir, worker_id, idle_secs, total_secs, reclaim_secs=DEFAU
             except OSError:
                 pass
 
+    def hand_over(claimed):
+        # Keep the marker while the worker answers. Without it, a message that
+        # lands mid-reply wakes a second worker and is hidden from this one.
+        _write_marker(marker, worker_id, int(time.time()), int(time.time()))
+        return claimed, "claimed"
+
     last_sig, last_beat, last_check = object(), 0.0, 0.0
     try:
         while True:
@@ -325,7 +331,7 @@ def wait_pending(queue_dir, worker_id, idle_secs, total_secs, reclaim_secs=DEFAU
                 last_sig, last_check = sig, now
                 claimed = claim_pending(queue_dir, int(now), reclaim_secs, "warm")
                 if claimed:
-                    return claimed, "claimed"
+                    return hand_over(claimed)
             reason = None
             if now - started_at >= total_secs:
                 reason = "total"
@@ -336,10 +342,11 @@ def wait_pending(queue_dir, worker_id, idle_secs, total_secs, reclaim_secs=DEFAU
                 # before it checks the marker, so nothing can fall between the two.
                 drop_marker()
                 claimed = claim_pending(queue_dir, int(time.time()), reclaim_secs, "warm")
-                return claimed, ("claimed" if claimed else reason)
+                return hand_over(claimed) if claimed else ([], reason)
             time.sleep(poll_secs)
-    finally:
+    except BaseException:
         drop_marker()
+        raise
 
 
 def with_context(batches, queue_dir):
